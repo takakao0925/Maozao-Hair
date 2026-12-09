@@ -33,6 +33,14 @@ ATTR_T = "hair_t"             # float 0..1 along the strand
 # Thickness callbacks (defined before settings)
 # ----------------------------------------------------------------------------
 
+def _smooth_update(self, context):
+    """Smooth toggle / slider: rebuild the strokes live so the result is visible right away."""
+    try:
+        apply_smoothing_live(context)
+    except Exception as exc:
+        print("Maozao Hair: live smoothing failed:", exc)
+
+
 def _thickness_mod_update(self, context):
     apply_thickness(context, create=False, weights=False)
 
@@ -103,10 +111,11 @@ class HairToolSettings(PropertyGroup):
         description="Number of vertex rows along each ribbon (root to tip)",
         default=8, min=2, max=64,
     )
-    width_segments: IntProperty(
-        name="Width Segments",
-        description="Quads across the ribbon width. 4 or more lets the thickness shape (round, trapezoid...) show up",
-        default=4, min=1, max=16,
+    width_points: IntProperty(
+        name="Width Points",
+        description=("Vertices across the ribbon width. 3 = left edge, center, right edge (diamond / triangle). "
+                     "Use 5 or more for Round or Trapezoid thickness shapes"),
+        default=3, min=2, max=17,
     )
     mid_width: FloatProperty(
         name="Max Width",
@@ -140,23 +149,27 @@ class HairToolSettings(PropertyGroup):
     seed: IntProperty(name="Seed", default=1, min=0)
 
     surface_offset: FloatProperty(
-        name="Surface Offset",
-        description="Lift ribbons off the hairnet along its normal",
+        name="Height above Hairnet",
+        description=("How far the ribbons float above the hairnet surface. "
+                     "0 = exactly on the hairnet (can flicker where they overlap)"),
         default=0.002, soft_min=-0.05, soft_max=0.05, unit='LENGTH', precision=4,
     )
     use_smooth: BoolProperty(
         name="Smooth",
-        description="Smooth the drawn centerline",
+        description="On: show the smoothed strokes. Off: show the strokes exactly as you drew them (updates all strands live)",
         default=True,
+        update=_smooth_update,
     )
     smooth_amount: FloatProperty(
         name="Smoothness",
-        description="How strongly the drawn centerline is smoothed (100% = very smooth, ends stay in place)",
+        description="How strongly the strokes are smoothed (100% = very smooth, ends stay in place). Updates all strands live",
         default=40.0, min=0.0, max=100.0, subtype='PERCENTAGE', precision=0,
+        update=_smooth_update,
     )
     min_step: IntProperty(
-        name="Sample Spacing (px)",
-        description="Minimum mouse distance between recorded stroke samples",
+        name="Stroke Spacing (px)",
+        description=("How many pixels the mouse must move before a new point is recorded while drawing. "
+                     "Small = follows your hand closely, large = rougher line"),
         default=4, min=1, max=50,
     )
     mirror_x: BoolProperty(
@@ -569,13 +582,14 @@ def create_strand(context, world_points, world_normals, rng=None):
     pts = [inv @ p for p in world_points]
     nrm = [(n_mat @ n).normalized() for n in world_normals]
 
-    iters = round(s.smooth_amount / 100.0 * 40) if s.use_smooth else 0
+    append_raw(sid, pts, nrm)          # keep the stroke as drawn, so Smooth can be toggled later
+    iters = smooth_iterations(s)
     pts = smooth_polyline(pts, iters)
     centers, normals = resample_multi(pts, s.point_count, nrm)
     normals = [n.normalized() if n.length > 1e-9 else Vector((0, 0, 1)) for n in normals]
     sides = ribbon_sides(centers, normals)
     widths = strand_widths(s, s.point_count, rng)
-    cols = s.width_segments + 1
+    cols = s.width_points
     grid = grid_from_ribbon(centers, sides, widths, cols)
 
     bm = bmesh.new()
@@ -588,6 +602,109 @@ def create_strand(context, world_points, world_normals, rng=None):
     if obj.modifiers.get(MOD_NAME):
         update_thickness_weights(obj, s)
     return obj
+
+
+def smooth_iterations(s):
+    return round(s.smooth_amount / 100.0 * 40) if s.use_smooth else 0
+
+
+# --- original (unsmoothed) strokes, kept so Smooth can be switched on and off live ---
+
+RAW_NAME = "Hair_RawStrokes"
+ATTR_RAW_N = "hair_normal"
+
+
+def get_raw_mesh(create=False):
+    me = bpy.data.meshes.get(RAW_NAME)
+    if me is None and create:
+        me = bpy.data.meshes.new(RAW_NAME)
+        me.use_fake_user = True      # data only, no object; survives save / reload
+    return me
+
+
+def append_raw(sid, pts, nrm):
+    me = get_raw_mesh(create=True)
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    l_sid = bm.verts.layers.int.get(ATTR_STRAND) or bm.verts.layers.int.new(ATTR_STRAND)
+    l_n = bm.verts.layers.float_vector.get(ATTR_RAW_N) or bm.verts.layers.float_vector.new(ATTR_RAW_N)
+    for p, n in zip(pts, nrm):
+        v = bm.verts.new(p)
+        v[l_sid] = sid
+        v[l_n] = n
+    bm.to_mesh(me)
+    bm.free()
+
+
+def read_raw():
+    """{strand_id: (points, normals)} in the ribbon object's local space."""
+    me = get_raw_mesh(create=False)
+    if me is None:
+        return {}
+    a_sid = me.attributes.get(ATTR_STRAND)
+    a_n = me.attributes.get(ATTR_RAW_N)
+    if a_sid is None or a_n is None:
+        return {}
+    out = {}
+    for i, v in enumerate(me.vertices):
+        pts, nrm = out.setdefault(a_sid.data[i].value, ([], []))
+        pts.append(v.co.copy())
+        nrm.append(Vector(a_n.data[i].vector))
+    return out
+
+
+def clear_raw():
+    me = get_raw_mesh(create=False)
+    if me is not None:
+        me.clear_geometry()
+
+
+def _write_grids(me, grids):
+    """Replace the ribbon mesh content with the given {strand_id: grid}."""
+    bm = bmesh.new()
+    layers = _layers(bm)
+    for sid, grid in sorted(grids.items()):
+        _add_grid(bm, layers, grid, sid)
+    me.clear_geometry()
+    bm.to_mesh(me)
+    bm.free()
+    me.update()
+
+
+def apply_smoothing_live(context):
+    """Re-shape every strand from its original stroke using the current Smooth settings.
+
+    Rows, width points and widths of each strand are kept; only the path changes.
+    """
+    if context.mode != 'OBJECT':
+        return 0
+    s = context.scene.hair_tool
+    obj = get_strands_object(context, create=False)
+    if obj is None:
+        return 0
+    me = obj.data
+    grids = _collect_grids(me)
+    raw = read_raw()
+    if not grids or not raw:
+        return 0
+    iters = smooth_iterations(s)
+    out, count = {}, 0
+    for sid, grid in grids.items():
+        stroke = raw.get(sid)
+        if stroke is None:
+            out[sid] = grid                 # older strand without a stored stroke: leave as is
+            continue
+        pts, nrm = stroke
+        rows, cols = len(grid), len(grid[0])
+        widths = [(row[-1] - row[0]).length for row in grid]
+        centers, normals = resample_multi(smooth_polyline(pts, iters), rows, nrm)
+        normals = [n.normalized() if n.length > 1e-9 else Vector((0, 0, 1)) for n in normals]
+        out[sid] = grid_from_ribbon(centers, ribbon_sides(centers, normals), widths, cols)
+        count += 1
+    _write_grids(me, out)
+    if obj.modifiers.get(MOD_NAME):
+        update_thickness_weights(obj, s)
+    return count
 
 
 def _collect_grids(me):
@@ -632,7 +749,7 @@ def rebuild_strands(context, only_selected):
     selected = _selected_strand_ids(me) if only_selected else set()
     targets = selected if selected else set(grids)
 
-    new_cols = s.width_segments + 1
+    new_cols = s.width_points
     out = {}
     count = 0
     for sid, grid in sorted(grids.items()):
@@ -1222,6 +1339,7 @@ class HAIR_OT_clear(Operator):
 
     def execute(self, context):
         get_strands_object(context, create=False).data.clear_geometry()
+        clear_raw()
         return {'FINISHED'}
 
 
@@ -1411,7 +1529,7 @@ class HAIR_PT_draw(_SubPanel, Panel):
         layout.separator()
         col = layout.column(align=True)
         col.prop(s, "point_count", slider=True)
-        col.prop(s, "width_segments", slider=True)
+        col.prop(s, "width_points", slider=True)
 
         layout.separator()
         count = ribbon_count(context)
@@ -1440,8 +1558,8 @@ class HAIR_PT_thickness(_SubPanel, Panel):
         col.prop(s, "thickness", slider=True)
         col.prop(s, "edge_thickness", slider=True)
         col.prop(s, "tip_thin", slider=True)
-        if s.width_segments < 4 and s.thickness_shape in {'ROUND', 'TRAPEZOID'}:
-            layout.label(text="Round / Trapezoid need Width Segments 4+", icon='INFO')
+        if s.width_points < 5 and s.thickness_shape in {'ROUND', 'TRAPEZOID'}:
+            layout.label(text="Round / Trapezoid need Width Points 5+", icon='INFO')
         row = layout.row(align=True)
         row.operator("hair.bake_thickness", icon='CHECKMARK')
         row.operator("hair.remove_thickness", text="Remove", icon='X')
