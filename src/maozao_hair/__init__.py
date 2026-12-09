@@ -126,8 +126,6 @@ class HairToolSettings(PropertyGroup):
         description="True once an edge has been selected for width sampling",
         default=False,
     )
-    sample_v0: IntProperty(name="Sample Edge Vertex 0", default=-1)
-    sample_v1: IntProperty(name="Sample Edge Vertex 1", default=-1)
     sampled_width: FloatProperty(
         name="Sampled Edge Length",
         description="Length of the edge you sampled (world units)",
@@ -381,35 +379,19 @@ def nearest_edge_length(obj, local_loc, poly_index):
     return nearest_edge(obj, local_loc, poly_index)[2]
 
 
-def select_edge_in_mesh(net, v0, v1):
-    """Select just this edge in the mesh so it shows orange in Edit Mode."""
-    me = net.data
-    me.vertices.foreach_set("select", [False] * len(me.vertices))
-    me.edges.foreach_set("select", [False] * len(me.edges))
-    me.polygons.foreach_set("select", [False] * len(me.polygons))
-    for e in me.edges:
-        if {e.vertices[0], e.vertices[1]} == {v0, v1}:
-            e.select = True
-            break
-    me.vertices[v0].select = True
-    me.vertices[v1].select = True
-    me.update()
-
-
-# --- viewport highlight for the picked / hovered hairnet edge ---
+# --- viewport preview: hovered hairnet edge while sampling, stroke while drawing ---
 
 _HOVER = {"edge": None}          # (v0, v1) while the sample tool is hovering
 _STROKE = {"pts": []}            # world-space stroke being drawn (live preview)
 _TOOL = {"token": 0}             # only the most recently started modal tool stays alive
 _DRAW = {"handle": None, "failed": False}
 STROKE_COLOR = (0.1, 0.85, 1.0, 1.0)         # cyan
+EDGE_HOVER_COLOR = (1.0, 0.9, 0.2, 1.0)      # yellow preview
 
 
 def _new_tool_token():
     _TOOL["token"] += 1
     return _TOOL["token"]
-EDGE_PICKED_COLOR = (1.0, 0.45, 0.0, 1.0)    # orange
-EDGE_HOVER_COLOR = (1.0, 0.9, 0.2, 1.0)      # yellow preview
 
 
 def _edge_world(net, v0, v1):
@@ -430,8 +412,6 @@ def _draw_edge_highlight():
         if net is None or net.type != 'MESH' or net.hide_get():
             return
         edges = []
-        if s.sample_done and s.sample_v0 >= 0:
-            edges.append(((s.sample_v0, s.sample_v1), EDGE_PICKED_COLOR))
         if _HOVER["edge"] is not None:
             edges.append((_HOVER["edge"], EDGE_HOVER_COLOR))
         stroke = _STROKE["pts"]
@@ -495,6 +475,23 @@ def get_strands_object(context, create=True):
     context.collection.objects.link(obj)
     s.strands = obj
     return obj
+
+
+_COUNT_CACHE = {"key": None, "count": 0}
+
+
+def ribbon_count(context):
+    """Number of ribbons stored in the ribbon object (cached by vertex count)."""
+    obj = get_strands_object(context, create=False)
+    if obj is None:
+        return 0
+    me = obj.data
+    key = (obj.name, len(me.vertices))
+    if _COUNT_CACHE["key"] != key:
+        attr = me.attributes.get(ATTR_STRAND)
+        _COUNT_CACHE["count"] = len({d.value for d in attr.data}) if attr is not None else 0
+        _COUNT_CACHE["key"] = key
+    return _COUNT_CACHE["count"]
 
 
 def ensure_strands_visible(context, obj):
@@ -1141,13 +1138,11 @@ class HAIR_OT_sample_width(Operator):
             v0, v1, length = hit
             s = context.scene.hair_tool
             s.sampled_width = length
-            s.sample_v0, s.sample_v1 = v0, v1
             s.sample_done = True
             s.width_mode = 'SAMPLE'
             sync_manual_from_sample(s)   # manual numbers now start from this edge size
-            select_edge_in_mesh(s.hairnet, v0, v1)   # orange in Edit Mode too
-            self._end()
-            self.report({'INFO'}, f"Sampled edge length: {length * 1000:.2f} mm (edge highlighted)")
+            self._end()   # the yellow hover preview disappears once the edge is picked
+            self.report({'INFO'}, f"Sampled edge length: {length * 1000:.2f} mm")
             return {'FINISHED'}
         return {'PASS_THROUGH'}
 
@@ -1164,7 +1159,6 @@ class HAIR_OT_clear_width_sample(Operator):
     def execute(self, context):
         s = context.scene.hair_tool
         s.sample_done = False
-        s.sample_v0 = s.sample_v1 = -1
         s.width_mode = 'MANUAL'
         if context.area:
             context.area.tag_redraw()
@@ -1356,6 +1350,7 @@ class HAIR_PT_width(_SubPanel, Panel):
                 hint = layout.box()
                 hint.alert = True
                 hint.label(text="Select an edge on the hairnet", icon='INFO')
+                hint.label(text="Edge width: not selected yet")
                 row = hint.row(align=True)
                 row.operator("hair.sample_width", text="Select Edge", icon='EYEDROPPER')
                 row.operator("hair.clear_width_sample", text="", icon='X')
@@ -1367,9 +1362,7 @@ class HAIR_PT_width(_SubPanel, Panel):
         else:
             layout.prop(s, "mid_width", slider=True)
             layout.operator("hair.sample_width", text="Sample from Edge", icon='EYEDROPPER')
-        row = layout.row(align=True)
-        row.prop(s, "mid_random", slider=True)
-        row.prop(s, "seed")
+        layout.prop(s, "mid_random", slider=True)
 
         # width curve: left = root, right = tip, height = fraction of Max Width
         layout.separator()
@@ -1378,9 +1371,12 @@ class HAIR_PT_width(_SubPanel, Panel):
         if node is not None:
             layout.template_curve_mapping(node, "mapping", type='NONE', levels=False, brush=False,
                                           use_negative_slope=False, show_tone=False, show_presets=False)
-            f = width_curve_function()
-            w = max_width(s)
-            layout.label(text=f"Root {w * f(0.0) * 1000:.1f} mm   |   Tip {w * f(1.0) * 1000:.1f} mm   |   Max {w * 1000:.1f} mm")
+            if s.width_mode == 'SAMPLE' and not s.sample_done:
+                layout.label(text="Root -   |   Tip -   |   Max -   (no edge selected yet)")
+            else:
+                f = width_curve_function()
+                w = max_width(s)
+                layout.label(text=f"Root {w * f(0.0) * 1000:.1f} mm   |   Tip {w * f(1.0) * 1000:.1f} mm   |   Max {w * 1000:.1f} mm")
             layout.operator("hair.reset_width_curve", icon='LOOP_BACK')
         else:
             layout.operator("hair.create_width_curve", icon='ADD')
@@ -1413,9 +1409,11 @@ class HAIR_PT_draw(_SubPanel, Panel):
         col.prop(s, "width_segments", slider=True)
 
         layout.separator()
+        count = ribbon_count(context)
+        layout.label(text=f"Ribbons in scene: {count}", icon='MESH_GRID')
         layout.prop(s, "only_selected")
         layout.operator("hair.rebuild_strands", icon='FILE_REFRESH')
-        layout.operator("hair.clear_strands", icon='TRASH')
+        layout.operator("hair.clear_strands", text="Clear All Ribbons", icon='TRASH')
 
 
 class HAIR_PT_thickness(_SubPanel, Panel):

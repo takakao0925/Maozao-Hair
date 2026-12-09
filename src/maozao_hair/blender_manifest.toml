@@ -1,7 +1,7 @@
 schema_version = "1.0.0"
 
 id = "maozao_hair"
-version = "0.6.1"
+version = "0.6.2"
 name = "Maozao Hair Strand Tool"
 tagline = "Draw hair strands on a hairnet with per-point width control"
 maintainer = "Taka"
