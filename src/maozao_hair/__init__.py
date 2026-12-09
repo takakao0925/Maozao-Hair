@@ -10,6 +10,7 @@ from bpy.props import (
     IntProperty,
     PointerProperty,
 )
+from bpy.app.handlers import persistent
 from bpy.types import Operator, Panel, PropertyGroup
 from bpy_extras import view3d_utils
 from mathutils import Vector
@@ -35,11 +36,8 @@ def _thickness_mod_update(self, context):
 
 
 def sync_manual_from_sample(s):
-    """Make the manual Root/Mid/Tip numbers follow the sampled edge (numeric baseline)."""
-    mid = s.sampled_width * s.sample_multiplier
-    s.mid_width = mid
-    s.root_width = mid * s.root_ratio
-    s.tip_width = mid * s.tip_ratio
+    """Make the manual Max Width follow the sampled edge (numeric baseline)."""
+    s.mid_width = s.sampled_width * s.sample_multiplier
 
 
 def _sample_update(self, context):
@@ -108,18 +106,10 @@ class HairToolSettings(PropertyGroup):
         description="Quads across the ribbon width (2 or more lets the thickness profile curve)",
         default=2, min=1, max=16,
     )
-    root_width: FloatProperty(
-        name="Root Width", description="Full ribbon width at the root",
-        default=0.010, min=0.0, soft_max=0.1, unit='LENGTH', precision=4,
-    )
     mid_width: FloatProperty(
-        name="Mid Width", description="Full ribbon width at the widest point",
+        name="Max Width",
+        description="Full ribbon width where the width curve reaches 1 (the shape comes from the curve)",
         default=0.020, min=0.0, soft_max=0.1, unit='LENGTH', precision=4,
-    )
-    tip_width: FloatProperty(
-        name="Tip Width",
-        description="Full ribbon width at the tip (kept above zero so faces stay quads)",
-        default=0.002, min=0.0, soft_max=0.1, unit='LENGTH', precision=4,
     )
     width_mode: EnumProperty(
         name="Width Source",
@@ -146,26 +136,9 @@ class HairToolSettings(PropertyGroup):
         default=1.0, min=0.01, soft_max=4.0,
         update=_sample_update,
     )
-    root_ratio: FloatProperty(
-        name="Root Ratio",
-        description="Root width as a fraction of the widest width (Sample mode)",
-        default=0.5, min=0.0, max=2.0, subtype='FACTOR',
-        update=_sample_update,
-    )
-    tip_ratio: FloatProperty(
-        name="Tip Ratio",
-        description="Tip width as a fraction of the widest width (Sample mode)",
-        default=0.1, min=0.0, max=2.0, subtype='FACTOR',
-        update=_sample_update,
-    )
-    mid_position: FloatProperty(
-        name="Mid Position",
-        description="Where along the strand the widest point sits (0 = root, 1 = tip)",
-        default=0.4, min=0.05, max=0.95, subtype='FACTOR',
-    )
     mid_random: FloatProperty(
-        name="Mid Width Variation",
-        description="Random variation of the mid width per strand",
+        name="Width Variation",
+        description="Random width variation per strand",
         default=0.25, min=0.0, max=1.0, subtype='FACTOR',
     )
     seed: IntProperty(name="Seed", default=1, min=0)
@@ -231,13 +204,65 @@ def smoothstep(x):
     return x * x * (3.0 - 2.0 * x)
 
 
-def width_profile(t, root, mid, tip, mid_pos):
-    """Full width at normalized position t (0 root, 1 tip)."""
-    if t <= mid_pos:
-        w = root + (mid - root) * smoothstep(t / mid_pos)
-    else:
-        w = mid + (tip - mid) * smoothstep((t - mid_pos) / (1.0 - mid_pos))
-    return max(w, 1e-5)
+# --- width curve (Blender's own curve editor, stored in a hidden node group) ---
+
+WIDTH_TREE = "Maozao_HairWidth"
+WIDTH_NODE = "WidthCurve"
+DEFAULT_WIDTH_POINTS = [(0.0, 0.5), (0.2, 0.85), (0.4, 1.0), (0.7, 0.55), (1.0, 0.08)]
+
+
+def reset_width_mapping(mapping):
+    """Put the width curve back to the default root-thick-tip shape."""
+    mapping.use_clip = True
+    mapping.clip_min_x, mapping.clip_max_x = 0.0, 1.0
+    mapping.clip_min_y, mapping.clip_max_y = 0.0, 1.0
+    curve = mapping.curves[0]
+    while len(curve.points) > 2:
+        curve.points.remove(curve.points[-1])
+    curve.points[0].location = DEFAULT_WIDTH_POINTS[0]
+    curve.points[1].location = DEFAULT_WIDTH_POINTS[-1]
+    for x, y in DEFAULT_WIDTH_POINTS[1:-1]:
+        curve.points.new(x, y)
+    mapping.update()
+
+
+def get_width_node():
+    tree = bpy.data.node_groups.get(WIDTH_TREE)
+    return tree.nodes.get(WIDTH_NODE) if tree is not None else None
+
+
+def ensure_width_curve():
+    """Create the hidden width-curve datablock if needed (call from operators/timers, not draw)."""
+    tree = bpy.data.node_groups.get(WIDTH_TREE)
+    if tree is None or tree.bl_idname != 'ShaderNodeTree':
+        tree = bpy.data.node_groups.new(WIDTH_TREE, 'ShaderNodeTree')
+        tree.use_fake_user = True
+    node = tree.nodes.get(WIDTH_NODE)
+    if node is None:
+        node = tree.nodes.new('ShaderNodeFloatCurve')
+        node.name = WIDTH_NODE
+        reset_width_mapping(node.mapping)
+    return node
+
+
+def _fallback_width(t):
+    pts = DEFAULT_WIDTH_POINTS
+    for (x0, y0), (x1, y1) in zip(pts, pts[1:]):
+        if t <= x1:
+            f = 0.0 if x1 == x0 else (t - x0) / (x1 - x0)
+            return y0 + (y1 - y0) * f
+    return pts[-1][1]
+
+
+def width_curve_function():
+    """Return f(t) -> 0..1 width factor from the curve editor (t: 0 root, 1 tip)."""
+    node = get_width_node()
+    if node is None:
+        return _fallback_width
+    mapping = node.mapping
+    mapping.initialize()
+    curve = mapping.curves[0]
+    return lambda t: mapping.evaluate(curve, t)
 
 
 def smooth_polyline(pts, iters):
@@ -306,22 +331,19 @@ def ribbon_sides(centers, normals):
     return sides
 
 
-def effective_widths(s):
-    """(root, mid, tip) full widths according to the Width Source option."""
-    if s.width_mode == 'SAMPLE':
-        mid = s.sampled_width * s.sample_multiplier
-        return mid * s.root_ratio, mid, mid * s.tip_ratio
-    return s.root_width, s.mid_width, s.tip_width
+def max_width(s):
+    """Full width at curve value 1, according to the Width Source option."""
+    if s.width_mode == 'SAMPLE' and s.sample_done:
+        return s.sampled_width * s.sample_multiplier
+    return s.mid_width
 
 
 def strand_widths(s, count, rng):
-    root, mid, tip = effective_widths(s)
-    mid = mid * (1.0 + (rng.random() * 2.0 - 1.0) * s.mid_random)
-    mid = max(mid, 0.0)
-    return [
-        width_profile(i / (count - 1), root, mid, tip, s.mid_position)
-        for i in range(count)
-    ]
+    scale = max_width(s) * (1.0 + (rng.random() * 2.0 - 1.0) * s.mid_random)
+    scale = max(scale, 0.0)
+    f = width_curve_function()
+    # kept above zero so every face stays a quad
+    return [max(scale * f(i / (count - 1)), 1e-5) for i in range(count)]
 
 
 def nearest_edge_length(obj, local_loc, poly_index):
@@ -423,6 +445,7 @@ def create_strand(context, world_points, world_normals, rng=None):
     s = context.scene.hair_tool
     obj = get_strands_object(context)
     me = obj.data
+    ensure_width_curve()
     sid = _next_strand_id(me)
     rng = rng or random.Random(s.seed + sid)
 
@@ -487,6 +510,7 @@ def rebuild_strands(context, only_selected):
     if obj is None:
         return 0
     me = obj.data
+    ensure_width_curve()
     grids = _collect_grids(me)
     if not grids:
         return 0
@@ -971,6 +995,28 @@ class HAIR_OT_clear_width_sample(Operator):
         return {'FINISHED'}
 
 
+class HAIR_OT_create_width_curve(Operator):
+    bl_idname = "hair.create_width_curve"
+    bl_label = "Create Width Curve"
+    bl_description = "Create the width curve editor"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        ensure_width_curve()
+        return {'FINISHED'}
+
+
+class HAIR_OT_reset_width_curve(Operator):
+    bl_idname = "hair.reset_width_curve"
+    bl_label = "Reset Curve"
+    bl_description = "Reset the width curve to the default shape"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        reset_width_mapping(ensure_width_curve().mapping)
+        return {'FINISHED'}
+
+
 class HAIR_OT_rebuild(Operator):
     bl_idname = "hair.rebuild_strands"
     bl_label = "Apply Rows & Width"
@@ -1108,13 +1154,13 @@ class HAIR_PT_hairnet(_SubPanel, Panel):
 
         col = layout.column(align=True)
         col.label(text="Grid")
-        col.prop(s, "net_segments")
-        col.prop(s, "net_dome_rings")
-        col.prop(s, "net_body_rings")
+        col.prop(s, "net_segments", slider=True)
+        col.prop(s, "net_dome_rings", slider=True)
+        col.prop(s, "net_body_rings", slider=True)
         col = layout.column(align=True)
         col.label(text="Size")
-        col.prop(s, "net_radius")
-        col.prop(s, "net_body_height")
+        col.prop(s, "net_radius", slider=True)
+        col.prop(s, "net_body_height", slider=True)
         layout.operator("hair.regenerate_hairnet", icon='FILE_REFRESH')
 
 
@@ -1142,36 +1188,41 @@ class HAIR_PT_ribbon(_SubPanel, Panel):
                 row.operator("hair.clear_width_sample", text="", icon='X')
             else:
                 row = box.row(align=True)
-                row.prop(s, "sampled_width", text="Edge")
+                row.prop(s, "sampled_width", text="Edge", slider=True)
                 row.operator("hair.sample_width", text="", icon='EYEDROPPER')
                 row.operator("hair.clear_width_sample", text="", icon='X')
-                box.prop(s, "sample_multiplier")
-                col = box.column(align=True)
-                col.prop(s, "root_ratio")
-                col.prop(s, "tip_ratio")
-                root, mid, tip = effective_widths(s)
-                box.label(text=f"Widths: {root * 1000:.1f} / {mid * 1000:.1f} / {tip * 1000:.1f} mm")
+                box.prop(s, "sample_multiplier", slider=True)
         else:
-            col = box.column(align=True)
-            col.prop(s, "root_width")
-            col.prop(s, "mid_width")
-            col.prop(s, "tip_width")
+            box.prop(s, "mid_width", slider=True)
             box.operator("hair.sample_width", text="Sample from Edge", icon='EYEDROPPER')
-        box.prop(s, "mid_position")
-        box.prop(s, "mid_random")
+        box.prop(s, "mid_random", slider=True)
+
+        # width curve: left = root, right = tip, height = fraction of Max Width
+        box.separator()
+        box.label(text="Width along strand  (left = root, right = tip)")
+        node = get_width_node()
+        if node is not None:
+            box.template_curve_mapping(node, "mapping", type='NONE', levels=False, brush=False,
+                                       use_negative_slope=False, show_tone=False, show_presets=False)
+            f = width_curve_function()
+            w = max_width(s)
+            box.label(text=f"Root {w * f(0.0) * 1000:.1f} mm   |   Tip {w * f(1.0) * 1000:.1f} mm   |   Max {w * 1000:.1f} mm")
+            box.operator("hair.reset_width_curve", icon='LOOP_BACK')
+        else:
+            box.operator("hair.create_width_curve", icon='ADD')
 
         # --- draw ---
         layout.operator("hair.draw_strands", icon='BRUSH_DATA')
         layout.prop(s, "mirror_x")
         col = layout.column(align=True)
-        col.prop(s, "surface_offset")
-        col.prop(s, "smooth_iter")
-        col.prop(s, "min_step")
+        col.prop(s, "surface_offset", slider=True)
+        col.prop(s, "smooth_iter", slider=True)
+        col.prop(s, "min_step", slider=True)
 
         layout.separator()
         col = layout.column(align=True)
-        col.prop(s, "point_count")
-        col.prop(s, "width_segments")
+        col.prop(s, "point_count", slider=True)
+        col.prop(s, "width_segments", slider=True)
         layout.prop(s, "seed")
         layout.prop(s, "only_selected")
         layout.operator("hair.rebuild_strands", icon='FILE_REFRESH')
@@ -1193,10 +1244,10 @@ class HAIR_PT_thickness(_SubPanel, Panel):
                         text="Update Thickness" if has_mod else "Add Thickness",
                         icon='MOD_SOLIDIFY')
         col = layout.column(align=True)
-        col.prop(s, "thickness")
-        col.prop(s, "edge_thickness")
-        col.prop(s, "profile_power")
-        col.prop(s, "tip_thin")
+        col.prop(s, "thickness", slider=True)
+        col.prop(s, "edge_thickness", slider=True)
+        col.prop(s, "profile_power", slider=True)
+        col.prop(s, "tip_thin", slider=True)
         row = layout.row(align=True)
         row.operator("hair.bake_thickness", icon='CHECKMARK')
         row.operator("hair.remove_thickness", text="Remove", icon='X')
@@ -1212,6 +1263,8 @@ classes = (
     HAIR_OT_draw_strands,
     HAIR_OT_sample_width,
     HAIR_OT_clear_width_sample,
+    HAIR_OT_create_width_curve,
+    HAIR_OT_reset_width_curve,
     HAIR_OT_rebuild,
     HAIR_OT_clear,
     HAIR_OT_add_thickness,
@@ -1224,13 +1277,36 @@ classes = (
 )
 
 
+@persistent
+def _on_load_post(_dummy):
+    # make sure the width-curve editor exists in every file that is opened
+    try:
+        ensure_width_curve()
+    except Exception:
+        pass
+
+
+def _ensure_later():
+    try:
+        ensure_width_curve()
+    except Exception:
+        return 0.5   # data not ready yet, try again shortly
+    return None
+
+
 def register():
     for c in classes:
         bpy.utils.register_class(c)
     bpy.types.Scene.hair_tool = PointerProperty(type=HairToolSettings)
+    bpy.app.handlers.load_post.append(_on_load_post)
+    bpy.app.timers.register(_ensure_later, first_interval=0.3)
 
 
 def unregister():
+    if _on_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_on_load_post)
+    if bpy.app.timers.is_registered(_ensure_later):
+        bpy.app.timers.unregister(_ensure_later)
     del bpy.types.Scene.hair_tool
     for c in reversed(classes):
         bpy.utils.unregister_class(c)
