@@ -12,7 +12,9 @@ from bpy.props import (
 )
 from bpy.app.handlers import persistent
 from bpy.types import Operator, Panel, PropertyGroup
+import gpu
 from bpy_extras import view3d_utils
+from gpu_extras.batch import batch_for_shader
 from mathutils import Vector
 
 STRANDS_NAME = "Hair_Ribbons"
@@ -124,6 +126,8 @@ class HairToolSettings(PropertyGroup):
         description="True once an edge has been selected for width sampling",
         default=False,
     )
+    sample_v0: IntProperty(name="Sample Edge Vertex 0", default=-1)
+    sample_v1: IntProperty(name="Sample Edge Vertex 1", default=-1)
     sampled_width: FloatProperty(
         name="Sampled Edge Length",
         description="Length of the edge you sampled (world units)",
@@ -352,8 +356,8 @@ def strand_widths(s, count, rng):
     return [max(scale * f(i / (count - 1)), 1e-5) for i in range(count)]
 
 
-def nearest_edge_length(obj, local_loc, poly_index):
-    """World-space length of the edge of polygon `poly_index` closest to `local_loc`."""
+def nearest_edge(obj, local_loc, poly_index):
+    """Edge of polygon `poly_index` closest to `local_loc`: (vertex0, vertex1, world length)."""
     me = obj.data
     poly = me.polygons[poly_index]
     mw = obj.matrix_world
@@ -366,9 +370,96 @@ def nearest_edge_length(obj, local_loc, poly_index):
         t = 0.0 if denom < 1e-18 else max(0.0, min(1.0, (local_loc - a).dot(ab) / denom))
         d = (local_loc - (a + ab * t)).length
         if best is None or d < best[0]:
-            best = (d, a, b)
-    _d, a, b = best
-    return ((mw @ a) - (mw @ b)).length
+            best = (d, ek[0], ek[1])
+    _d, v0, v1 = best
+    length = ((mw @ me.vertices[v0].co) - (mw @ me.vertices[v1].co)).length
+    return v0, v1, length
+
+
+def nearest_edge_length(obj, local_loc, poly_index):
+    """World-space length of the edge of polygon `poly_index` closest to `local_loc`."""
+    return nearest_edge(obj, local_loc, poly_index)[2]
+
+
+def select_edge_in_mesh(net, v0, v1):
+    """Select just this edge in the mesh so it shows orange in Edit Mode."""
+    me = net.data
+    me.vertices.foreach_set("select", [False] * len(me.vertices))
+    me.edges.foreach_set("select", [False] * len(me.edges))
+    me.polygons.foreach_set("select", [False] * len(me.polygons))
+    for e in me.edges:
+        if {e.vertices[0], e.vertices[1]} == {v0, v1}:
+            e.select = True
+            break
+    me.vertices[v0].select = True
+    me.vertices[v1].select = True
+    me.update()
+
+
+# --- viewport highlight for the picked / hovered hairnet edge ---
+
+_HOVER = {"edge": None}          # (v0, v1) while the sample tool is hovering
+_STROKE = {"pts": []}            # world-space stroke being drawn (live preview)
+_TOOL = {"token": 0}             # only the most recently started modal tool stays alive
+_DRAW = {"handle": None, "failed": False}
+STROKE_COLOR = (0.1, 0.85, 1.0, 1.0)         # cyan
+
+
+def _new_tool_token():
+    _TOOL["token"] += 1
+    return _TOOL["token"]
+EDGE_PICKED_COLOR = (1.0, 0.45, 0.0, 1.0)    # orange
+EDGE_HOVER_COLOR = (1.0, 0.9, 0.2, 1.0)      # yellow preview
+
+
+def _edge_world(net, v0, v1):
+    me = net.data
+    if not (0 <= v0 < len(me.vertices) and 0 <= v1 < len(me.vertices)):
+        return None
+    mw = net.matrix_world
+    return mw @ me.vertices[v0].co, mw @ me.vertices[v1].co
+
+
+def _draw_edge_highlight():
+    if _DRAW["failed"]:
+        return
+    try:
+        context = bpy.context
+        s = getattr(context.scene, "hair_tool", None)
+        net = s.hairnet if s else None
+        if net is None or net.type != 'MESH' or net.hide_get():
+            return
+        edges = []
+        if s.sample_done and s.sample_v0 >= 0:
+            edges.append(((s.sample_v0, s.sample_v1), EDGE_PICKED_COLOR))
+        if _HOVER["edge"] is not None:
+            edges.append((_HOVER["edge"], EDGE_HOVER_COLOR))
+        stroke = _STROKE["pts"]
+        if not edges and len(stroke) < 2:
+            return
+        region = context.region
+        shader = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+        shader.uniform_float("viewportSize", (region.width, region.height))
+        shader.uniform_float("lineWidth", 5.0)
+        gpu.state.blend_set('ALPHA')
+        gpu.state.depth_test_set('NONE')
+        for (v0, v1), color in edges:
+            pts = _edge_world(net, v0, v1)
+            if pts is None:
+                continue
+            batch = batch_for_shader(shader, 'LINES', {"pos": [tuple(pts[0]), tuple(pts[1])]})
+            shader.uniform_float("color", color)
+            batch.draw(shader)
+        if len(stroke) >= 2:
+            shader.uniform_float("lineWidth", 3.0)
+            batch = batch_for_shader(shader, 'LINE_STRIP', {"pos": [tuple(p) for p in stroke]})
+            shader.uniform_float("color", STROKE_COLOR)
+            batch.draw(shader)
+        gpu.state.depth_test_set('NONE')
+        gpu.state.blend_set('NONE')
+    except Exception as exc:       # never spam the console from a draw callback
+        _DRAW["failed"] = True
+        print("Maozao Hair: edge highlight disabled:", exc)
 
 
 def grid_from_ribbon(centers, sides, widths, cols):
@@ -404,6 +495,20 @@ def get_strands_object(context, create=True):
     context.collection.objects.link(obj)
     s.strands = obj
     return obj
+
+
+def ensure_strands_visible(context, obj):
+    """Make sure the ribbon object can actually be seen (not hidden / not in a dead collection)."""
+    if obj.name not in context.view_layer.objects:
+        # not part of this view layer (collection excluded or unlinked): link it to the active collection
+        if obj.name not in context.collection.objects:
+            context.collection.objects.link(obj)
+    try:
+        obj.hide_set(False)
+    except RuntimeError:
+        pass
+    obj.hide_viewport = False
+    obj.hide_render = False
 
 
 def _layers(bm):
@@ -452,6 +557,7 @@ def create_strand(context, world_points, world_normals, rng=None):
     obj = get_strands_object(context)
     me = obj.data
     ensure_width_curve()
+    ensure_strands_visible(context, obj)
     sid = _next_strand_id(me)
     rng = rng or random.Random(s.seed + sid)
 
@@ -826,6 +932,9 @@ class HAIR_OT_draw_strands(Operator):
         self.last_px = None
         self.drawing = False
         self.drawn = 0
+        self.token = _new_tool_token()    # any older Draw/Sample modal stops itself
+        _HOVER["edge"] = None
+        _STROKE["pts"] = []
         context.window_manager.modal_handler_add(self)
         self._set_header(context)
         return {'RUNNING_MODAL'}
@@ -837,6 +946,8 @@ class HAIR_OT_draw_strands(Operator):
 
     def _finish(self, context):
         self.area.header_text_set(None)
+        _STROKE["pts"] = []
+        self.area.tag_redraw()
         return {'FINISHED'} if self.drawn else {'CANCELLED'}
 
     def _window_region(self, event):
@@ -860,26 +971,44 @@ class HAIR_OT_draw_strands(Operator):
             self.stroke.append(hit[0])
             self.normals.append(hit[1])
             self.last_px = coord
+            _STROKE["pts"] = self.stroke      # live cyan preview of the stroke
+            self.area.tag_redraw()
 
     def _commit(self, context):
         s = context.scene.hair_tool
-        if len(self.stroke) >= 2:
-            create_strand(context, self.stroke, self.normals)
-            self.drawn += 1
-            if s.mirror_x:
-                create_strand(
-                    context,
-                    [Vector((-p.x, p.y, p.z)) for p in self.stroke],
-                    [Vector((-n.x, n.y, n.z)) for n in self.normals],
-                )
-            bpy.ops.ed.undo_push(message="Draw hair strand")
-            context.area.tag_redraw()
+        count = len(self.stroke)
+        if count >= 2:
+            try:
+                create_strand(context, self.stroke, self.normals)
+                self.drawn += 1
+                if s.mirror_x:
+                    create_strand(
+                        context,
+                        [Vector((-p.x, p.y, p.z)) for p in self.stroke],
+                        [Vector((-n.x, n.y, n.z)) for n in self.normals],
+                    )
+                bpy.ops.ed.undo_push(message="Draw hair strand")
+                obj = get_strands_object(context, create=False)
+                total = len({d.value for d in obj.data.attributes[ATTR_STRAND].data}) if obj else 0
+                self.report({'INFO'}, f"Strand created ({total} total)")
+            except Exception as exc:
+                self.report({'ERROR'}, f"Could not create strand: {exc}")
+        else:
+            self.report({'WARNING'},
+                        "Stroke too short or not on the hairnet - drag across the hairnet surface")
+        _STROKE["pts"] = []
         self.stroke = []
         self.normals = []
         self.last_px = None
         self.drawing = False
+        context.area.tag_redraw()
 
     def modal(self, context, event):
+        # a newer Draw / Sample tool was started: stop this one but let the event through
+        if self.token != _TOOL["token"]:
+            _STROKE["pts"] = []
+            return {'CANCELLED', 'PASS_THROUGH'}
+
         # Let navigation through (Alt covers Industry Compatible keymap)
         if (event.alt or event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
                                         'TRACKPADPAN', 'TRACKPADZOOM', 'MOUSEROTATE'}
@@ -890,7 +1019,9 @@ class HAIR_OT_draw_strands(Operator):
             if self.drawing and event.type == 'ESC':
                 self.stroke = []
                 self.normals = []
+                _STROKE["pts"] = []
                 self.drawing = False
+                self.area.tag_redraw()
                 return {'RUNNING_MODAL'}
             return self._finish(context)
 
@@ -922,6 +1053,7 @@ class HAIR_OT_draw_strands(Operator):
 
     def cancel(self, context):
         self.area.header_text_set(None)
+        _STROKE["pts"] = []
 
 
 class HAIR_OT_sample_width(Operator):
@@ -947,6 +1079,8 @@ class HAIR_OT_sample_width(Operator):
             return {'CANCELLED'}
         self.area = context.area
         self.area.header_text_set("Sample width: click a hairnet edge | Alt/MMB/Wheel = navigate | RMB/Esc = cancel")
+        self.token = _new_tool_token()    # any older Draw/Sample modal stops itself
+        _STROKE["pts"] = []
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
 
@@ -969,36 +1103,56 @@ class HAIR_OT_sample_width(Operator):
                                           depsgraph=context.view_layer.depsgraph)
         if not ok:
             return None
-        return nearest_edge_length(net, loc, idx)
+        return nearest_edge(net, loc, idx)   # (v0, v1, length)
+
+    def _end(self):
+        _HOVER["edge"] = None
+        self.area.header_text_set(None)
+        self.area.tag_redraw()
 
     def modal(self, context, event):
+        if self.token != _TOOL["token"]:
+            _HOVER["edge"] = None
+            return {'CANCELLED', 'PASS_THROUGH'}
         if (event.alt or event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
                                         'TRACKPADPAN', 'TRACKPADZOOM', 'MOUSEROTATE'}
                 or event.type.startswith('NUMPAD') or event.type.startswith('NDOF')):
             return {'PASS_THROUGH'}
         if (event.type == 'ESC' or event.type == 'RIGHTMOUSE') and event.value == 'PRESS':
-            self.area.header_text_set(None)
+            self._end()
             return {'CANCELLED'}
+
+        if event.type == 'MOUSEMOVE':
+            region = self._window_region(event)
+            hit = self._pick(context, event, region) if region is not None else None
+            new = (hit[0], hit[1]) if hit else None
+            if new != _HOVER["edge"]:
+                _HOVER["edge"] = new          # live yellow preview of the edge under the mouse
+                self.area.tag_redraw()
+            return {'PASS_THROUGH'}
+
         if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
             region = self._window_region(event)
             if region is None:
                 return {'PASS_THROUGH'}
-            length = self._pick(context, event, region)
-            if length is None:
+            hit = self._pick(context, event, region)
+            if hit is None:
                 return {'RUNNING_MODAL'}   # missed the hairnet, keep waiting
+            v0, v1, length = hit
             s = context.scene.hair_tool
             s.sampled_width = length
+            s.sample_v0, s.sample_v1 = v0, v1
             s.sample_done = True
             s.width_mode = 'SAMPLE'
             sync_manual_from_sample(s)   # manual numbers now start from this edge size
-            self.area.header_text_set(None)
-            context.area.tag_redraw()
-            self.report({'INFO'}, f"Sampled edge length: {length * 1000:.2f} mm")
+            select_edge_in_mesh(s.hairnet, v0, v1)   # orange in Edit Mode too
+            self._end()
+            self.report({'INFO'}, f"Sampled edge length: {length * 1000:.2f} mm (edge highlighted)")
             return {'FINISHED'}
         return {'PASS_THROUGH'}
 
     def cancel(self, context):
-        self.area.header_text_set(None)
+        self._end()
 
 
 class HAIR_OT_clear_width_sample(Operator):
@@ -1010,7 +1164,10 @@ class HAIR_OT_clear_width_sample(Operator):
     def execute(self, context):
         s = context.scene.hair_tool
         s.sample_done = False
+        s.sample_v0 = s.sample_v1 = -1
         s.width_mode = 'MANUAL'
+        if context.area:
+            context.area.tag_redraw()
         return {'FINISHED'}
 
 
@@ -1335,9 +1492,17 @@ def register():
     bpy.types.Scene.hair_tool = PointerProperty(type=HairToolSettings)
     bpy.app.handlers.load_post.append(_on_load_post)
     bpy.app.timers.register(_ensure_later, first_interval=0.3)
+    if not bpy.app.background:
+        _DRAW["failed"] = False
+        _DRAW["handle"] = bpy.types.SpaceView3D.draw_handler_add(
+            _draw_edge_highlight, (), 'WINDOW', 'POST_VIEW')
 
 
 def unregister():
+    if _DRAW["handle"] is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_DRAW["handle"], 'WINDOW')
+        _DRAW["handle"] = None
+    _HOVER["edge"] = None
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
     if bpy.app.timers.is_registered(_ensure_later):
