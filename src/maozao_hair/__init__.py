@@ -33,6 +33,34 @@ ATTR_T = "hair_t"             # float 0..1 along the strand
 # Thickness callbacks (defined before settings)
 # ----------------------------------------------------------------------------
 
+DEFAULT_WIDTH_POINTS = [(0.0, 0.26), (0.14, 0.35), (0.51, 0.40), (0.7877, 0.275), (1.0, 0.0)]
+
+# curve presets: (key, label, description, points)
+WIDTH_PRESETS = [
+    ('DEFAULT', "Default", "Gentle arch, thin tip", DEFAULT_WIDTH_POINTS),
+    ('STRAIGHT', "Straight Hair", "Almost the same width all the way; the end narrows slightly but stays blunt",
+     [(0.0, 0.35), (0.24, 0.42), (0.5622, 0.4062), (0.82, 0.26), (1.0, 0.12)]),
+    ('FLAT', "Flat", "Exactly the same width from root to tip",
+     [(0.0, 0.40), (0.5, 0.40), (1.0, 0.40)]),
+    ('POINTED', "Pointed Tip", "Narrows steadily to a sharp tip",
+     [(0.0, 0.30), (0.2, 0.40), (0.5, 0.32), (0.8, 0.14), (1.0, 0.0)]),
+]
+
+
+def preset_points(key):
+    for k, _label, _desc, pts in WIDTH_PRESETS:
+        if k == key:
+            return pts
+    return DEFAULT_WIDTH_POINTS
+
+
+def _width_shape_update(self, context):
+    try:
+        reset_width_mapping(ensure_width_curve().mapping, preset_points(self.width_shape))
+    except Exception as exc:
+        print("Maozao Hair: width preset failed:", exc)
+
+
 def _smooth_update(self, context):
     """Smooth toggle / slider: rebuild the strokes live so the result is visible right away."""
     try:
@@ -208,6 +236,13 @@ class HairToolSettings(PropertyGroup):
         default='DIAMOND',
         update=_thickness_weights_update,
     )
+    width_shape: EnumProperty(
+        name="Shape",
+        description="Starting shape of the width curve. Pick one, then fine-tune the points below",
+        items=[(k, label, desc) for k, label, desc, _pts in WIDTH_PRESETS],
+        default='DEFAULT',
+        update=_width_shape_update,
+    )
     tip_thin: FloatProperty(
         name="Thinner at Tip",
         description="How much the thickness fades towards the tip of each strand",
@@ -229,20 +264,18 @@ def smoothstep(x):
 
 WIDTH_TREE = "Maozao_HairWidth"
 WIDTH_NODE = "WidthCurve"
-DEFAULT_WIDTH_POINTS = [(0.0, 0.26), (0.14, 0.35), (0.51, 0.40), (0.7877, 0.275), (1.0, 0.0)]
-
-
-def reset_width_mapping(mapping):
-    """Put the width curve back to the default root-thick-tip shape."""
+def reset_width_mapping(mapping, points=None):
+    """Put the width curve to a preset shape (default: root-thick-tip)."""
+    points = points or DEFAULT_WIDTH_POINTS
     mapping.use_clip = True
     mapping.clip_min_x, mapping.clip_max_x = 0.0, 1.0
     mapping.clip_min_y, mapping.clip_max_y = 0.0, 1.0
     curve = mapping.curves[0]
     while len(curve.points) > 2:
         curve.points.remove(curve.points[-1])
-    curve.points[0].location = DEFAULT_WIDTH_POINTS[0]
-    curve.points[1].location = DEFAULT_WIDTH_POINTS[-1]
-    for x, y in DEFAULT_WIDTH_POINTS[1:-1]:
+    curve.points[0].location = points[0]
+    curve.points[1].location = points[-1]
+    for x, y in points[1:-1]:
         curve.points.new(x, y)
     mapping.update()
 
@@ -1587,11 +1620,12 @@ class HAIR_OT_create_width_curve(Operator):
 class HAIR_OT_reset_width_curve(Operator):
     bl_idname = "hair.reset_width_curve"
     bl_label = "Reset Curve"
-    bl_description = "Reset the width curve to the default shape"
+    bl_description = "Put the width curve back to the selected Shape preset"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
-        reset_width_mapping(ensure_width_curve().mapping)
+        s = context.scene.hair_tool
+        reset_width_mapping(ensure_width_curve().mapping, preset_points(s.width_shape))
         return {'FINISHED'}
 
 
@@ -1778,6 +1812,7 @@ class HAIR_PT_width(_SubPanel, Panel):
         layout.label(text="Width along strand  (left = root, right = tip)")
         node = get_width_node()
         if node is not None:
+            layout.prop(s, "width_shape")
             layout.template_curve_mapping(node, "mapping", type='NONE', levels=False, brush=False,
                                           use_negative_slope=False, show_tone=False, show_presets=False)
             if s.width_mode == 'SAMPLE' and not s.sample_done:
