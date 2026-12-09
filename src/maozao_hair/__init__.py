@@ -229,7 +229,7 @@ def smoothstep(x):
 
 WIDTH_TREE = "Maozao_HairWidth"
 WIDTH_NODE = "WidthCurve"
-DEFAULT_WIDTH_POINTS = [(0.0, 0.5), (0.2, 0.85), (0.4, 1.0), (0.7, 0.55), (1.0, 0.08)]
+DEFAULT_WIDTH_POINTS = [(0.0, 0.26), (0.14, 0.35), (0.51, 0.40), (0.7877, 0.275), (1.0, 0.0)]
 
 
 def reset_width_mapping(mapping):
