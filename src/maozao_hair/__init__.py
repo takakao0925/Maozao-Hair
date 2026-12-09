@@ -196,6 +196,12 @@ class HairToolSettings(PropertyGroup):
         default=40.0, min=0.0, max=100.0, subtype='PERCENTAGE', precision=0,
         update=_smooth_update,
     )
+    snap_to_net: BoolProperty(
+        name="Snap to Hairnet",
+        description=("On: dragged points stay locked on the hairnet surface. "
+                     "Off: points move freely in the view plane, so they can leave the hairnet"),
+        default=True,
+    )
     smooth_adjusted: BoolProperty(
         name="Smooth Adjusted Too",
         description=("Also smooth strands you edited by hand (Step 4). Smoothing starts from the shape "
@@ -821,7 +827,7 @@ def apply_smoothing_live(context):
                 row = []
                 for c in range(cols):
                     p = sm[c][r]
-                    if iters and net is not None:
+                    if iters and net is not None and s.snap_to_net:
                         p = inv @ snap_to_hairnet(net, mw @ p, s.surface_offset)
                     row.append(p)
                 rows_out.append(row)
@@ -1601,17 +1607,26 @@ class HAIR_OT_adjust(Operator):
         inv = mw.inverted()
         rv3d = self.area.spaces.active.region_3d
         coord = (event.mouse_x - region.x, event.mouse_y - region.y)
-        hit = raycast_hairnet(context, region, rv3d, coord, s.surface_offset)
-        if hit is None:
-            return
         g = self.grab
+        if s.snap_to_net:
+            hit = raycast_hairnet(context, region, rv3d, coord, s.surface_offset)
+            if hit is None:
+                return
+            target = hit[0]
+        else:
+            # free move: stay at the same depth as the grabbed point, follow the mouse in the view plane
+            target = view3d_utils.region_2d_to_location_3d(region, rv3d, coord, g["anchor"])
+            if target is None:
+                return
         if self.mode == 'CENTER':
-            delta = hit[0] - g["anchor"]
+            delta = target - g["anchor"]
             for i in g["idxs"]:
-                p = snap_to_hairnet(s.hairnet, g["orig"][i] + delta, s.surface_offset)
+                p = g["orig"][i] + delta
+                if s.snap_to_net:
+                    p = snap_to_hairnet(s.hairnet, p, s.surface_offset)
                 me.vertices[i].co = inv @ p
         else:
-            me.vertices[g["idxs"][0]].co = inv @ hit[0]
+            me.vertices[g["idxs"][0]].co = inv @ target
         me.update()
         _ADJ["active"] = self._row_points(context, g["idxs"])
         self.area.tag_redraw()
@@ -1983,6 +1998,9 @@ class HAIR_PT_adjust(_SubPanel, Panel):
 
     def draw(self, context):
         layout = self.layout
+        s = context.scene.hair_tool
+        row = layout.row()
+        row.prop(s, "snap_to_net", toggle=True, text="Snap to Hairnet: " + ("On" if s.snap_to_net else "Off"))
         layout.label(text="Move Centerline = whole row  |  Vertices = one point")
         op = layout.operator("hair.adjust_strands", text="Move Centerline", icon='ORIENTATION_CURSOR')
         op.mode = 'CENTER'
