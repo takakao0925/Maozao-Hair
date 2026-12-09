@@ -1343,9 +1343,10 @@ class HAIR_OT_sample_width(Operator):
 # Step 4: Adjust (hand-edit ribbons while keeping them locked on the hairnet)
 # ----------------------------------------------------------------------------
 
-_ADJ = {"hover": [], "active": [], "handle": None, "failed": False}   # world-space points
+_ADJ = {"hover": [], "active": [], "dots": [], "handle": None, "failed": False}   # world-space points
 ADJ_HOVER_COLOR = (1.0, 0.9, 0.2, 1.0)    # yellow
 ADJ_ACTIVE_COLOR = (1.0, 0.45, 0.0, 1.0)  # orange
+ADJ_DOT_COLOR = (0.2, 0.9, 1.0, 1.0)      # cyan: every point you can grab
 
 
 def snap_to_hairnet(net, world_pos, offset):
@@ -1411,8 +1412,8 @@ def _draw_adjust_overlay():
     if _ADJ["failed"]:
         return
     try:
-        hover, active = _ADJ["hover"], _ADJ["active"]
-        if not hover and not active:
+        hover, active, dots = _ADJ["hover"], _ADJ["active"], _ADJ["dots"]
+        if not hover and not active and not dots:
             return
         region = bpy.context.region
         gpu.state.blend_set('ALPHA')
@@ -1421,6 +1422,10 @@ def _draw_adjust_overlay():
         line.uniform_float("viewportSize", (region.width, region.height))
         line.uniform_float("lineWidth", 3.0)
         pt = gpu.shader.from_builtin('UNIFORM_COLOR')
+        if dots:
+            gpu.state.point_size_set(6.0)
+            pt.uniform_float("color", ADJ_DOT_COLOR)
+            batch_for_shader(pt, 'POINTS', {"pos": [tuple(p) for p in dots]}).draw(pt)
         gpu.state.point_size_set(11.0)
         for pts, color in ((hover, ADJ_HOVER_COLOR), (active, ADJ_ACTIVE_COLOR)):
             if not pts:
@@ -1475,15 +1480,16 @@ class HAIR_OT_adjust(Operator):
         _ADJ["hover"], _ADJ["active"] = [], []
         context.window_manager.modal_handler_add(self)
         self._header()
+        self._refresh_dots(context)
         return {'RUNNING_MODAL'}
 
     def _header(self):
-        what = "centerline row" if self.mode == 'CENTER' else "edge vertex"
+        what = "centerline row (whole row moves)" if self.mode == 'CENTER' else "single vertex (only that point moves)"
         self.area.header_text_set(
             f"Adjust: LMB drag a {what} (stays on hairnet) | Alt/MMB/Wheel = navigate | RMB/Esc/Enter = finish")
 
     def _end(self):
-        _ADJ["hover"], _ADJ["active"] = [], []
+        _ADJ["hover"], _ADJ["active"], _ADJ["dots"] = [], [], []
         self.area.header_text_set(None)
         self.area.tag_redraw()
 
@@ -1505,9 +1511,12 @@ class HAIR_OT_adjust(Operator):
                 pos = sum((mw @ me.vertices[i].co for i in idxs), Vector()) / len(idxs)
                 out.append((pos, idxs))
             else:
-                for i in (idxs[0], idxs[-1]):
+                for i in idxs:      # every vertex on its own, edges and center alike
                     out.append((mw @ me.vertices[i].co, [i]))
         return out
+
+    def _refresh_dots(self, context):
+        _ADJ["dots"] = [pos for pos, _idxs in self._candidates(context)]
 
     def _pick(self, context, event, region):
         rv3d = self.area.spaces.active.region_3d
@@ -1551,7 +1560,7 @@ class HAIR_OT_adjust(Operator):
 
     def modal(self, context, event):
         if self.token != _TOOL["token"]:
-            _ADJ["hover"], _ADJ["active"] = [], []
+            _ADJ["hover"], _ADJ["active"], _ADJ["dots"] = [], [], []
             return {'CANCELLED', 'PASS_THROUGH'}
         if (event.alt or event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
                                         'TRACKPADPAN', 'TRACKPADZOOM', 'MOUSEROTATE'}
@@ -1586,6 +1595,7 @@ class HAIR_OT_adjust(Operator):
                 self.grab = None
                 _ADJ["active"] = []
                 bpy.ops.ed.undo_push(message="Adjust hair ribbon")
+                self._refresh_dots(context)
                 self.area.tag_redraw()
                 return {'RUNNING_MODAL'}
 
@@ -1908,10 +1918,10 @@ class HAIR_PT_adjust(_SubPanel, Panel):
 
     def draw(self, context):
         layout = self.layout
-        layout.label(text="Drag points; they stay on the hairnet")
+        layout.label(text="Move Centerline = whole row  |  Vertices = one point")
         op = layout.operator("hair.adjust_strands", text="Move Centerline", icon='ORIENTATION_CURSOR')
         op.mode = 'CENTER'
-        op = layout.operator("hair.adjust_strands", text="Adjust Width (edge vertex)", icon='ARROW_LEFTRIGHT')
+        op = layout.operator("hair.adjust_strands", text="Adjust Vertices (one by one)", icon='ARROW_LEFTRIGHT')
         op.mode = 'WIDTH'
         layout.operator("hair.snap_all", icon='SNAP_FACE')
         layout.label(text="Adjusted strands ignore the Smooth toggle", icon='INFO')
