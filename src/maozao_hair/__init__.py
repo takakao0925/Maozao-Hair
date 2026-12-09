@@ -1483,6 +1483,11 @@ def _draw_adjust_overlay():
         hover, active, dots = _ADJ["hover"], _ADJ["active"], _ADJ["dots"]
         if not hover and not active and not dots:
             return
+        ribbons = get_strands_object(bpy.context, create=False)
+        if ribbons is None or len(ribbons.data.vertices) == 0:
+            # ribbons were cleared / deleted: forget the grab points
+            _ADJ["hover"], _ADJ["active"], _ADJ["dots"] = [], [], []
+            return
         region = bpy.context.region
         gpu.state.blend_set('ALPHA')
         gpu.state.depth_test_set('NONE')
@@ -1644,6 +1649,12 @@ class HAIR_OT_adjust(Operator):
             self._end()
             return {'FINISHED'}
 
+        # nothing left to adjust (ribbons cleared or deleted): end the tool
+        ribbons = get_strands_object(context, create=False)
+        if ribbons is None or len(ribbons.data.vertices) == 0:
+            self._end()
+            return {'FINISHED'}
+
         if event.type == 'LEFTMOUSE':
             if event.value == 'PRESS':
                 region = self._window_region(event)
@@ -1779,6 +1790,8 @@ class HAIR_OT_clear(Operator):
     def execute(self, context):
         get_strands_object(context, create=False).data.clear_geometry()
         clear_raw()
+        _ADJ["hover"], _ADJ["active"], _ADJ["dots"] = [], [], []
+        _STROKE["pts"] = []
         return {'FINISHED'}
 
 
