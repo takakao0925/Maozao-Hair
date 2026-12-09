@@ -42,6 +42,8 @@ WIDTH_PRESETS = [
      [(0.0, 0.35), (0.24, 0.42), (0.5622, 0.4062), (0.82, 0.26), (1.0, 0.12)]),
     ('FLAT', "Flat", "Exactly the same width from root to tip",
      [(0.0, 0.40), (0.5, 0.40), (1.0, 0.40)]),
+    ('DROPLET', "Droplet", "Rounded bulge near the root, then a long taper to a sharp tip",
+     [(0.0, 0.37), (0.255, 0.56), (0.54, 0.40), (0.79, 0.18), (1.0, 0.0)]),
     ('POINTED', "Pointed Tip", "Narrows steadily to a sharp tip",
      [(0.0, 0.30), (0.2, 0.40), (0.5, 0.32), (0.8, 0.14), (1.0, 0.0)]),
 ]
