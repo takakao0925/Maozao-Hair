@@ -1,6 +1,7 @@
 import math
 import random
 
+import bmesh
 import bpy
 from bpy.props import (
     BoolProperty,
@@ -35,6 +36,31 @@ class HairToolSettings(PropertyGroup):
         name="Strands",
         description="Curve object that holds the drawn strands",
         type=bpy.types.Object,
+    )
+
+    # --- hairnet generator ---
+    net_segments: IntProperty(
+        name="Vertical Lines",
+        description="Number of vertical grid lines around the hairnet",
+        default=24, min=3, max=128,
+    )
+    net_dome_rings: IntProperty(
+        name="Dome Rings",
+        description="Number of horizontal rings on the rounded top part",
+        default=8, min=1, max=64,
+    )
+    net_body_rings: IntProperty(
+        name="Body Rings",
+        description="Number of horizontal rings on the straight lower part",
+        default=4, min=1, max=64,
+    )
+    net_radius: FloatProperty(
+        name="Radius", description="Radius of the hairnet",
+        default=0.1, min=0.001, soft_max=1.0, unit='LENGTH',
+    )
+    net_body_height: FloatProperty(
+        name="Body Height", description="Height of the straight lower part",
+        default=0.08, min=0.0, soft_max=1.0, unit='LENGTH',
     )
 
     point_count: IntProperty(
@@ -270,29 +296,138 @@ def raycast_hairnet(context, region, rv3d, coord, offset):
 # Operators
 # ----------------------------------------------------------------------------
 
+def build_hairnet_mesh(mesh, segments, dome_rings, body_rings, radius, body_height):
+    """Bird-cage hairnet: straight cylinder body + rounded dome, open at the bottom.
+
+    Origin sits at mid-height. Vertical lines = `segments`, horizontal rings =
+    body_rings (straight part, incl. the open bottom edge) + dome_rings (up to the pole).
+    """
+    total_h = body_height + radius
+    z0 = -total_h / 2.0
+
+    # ring profile: (ring radius, z) from the open bottom edge up to just below the pole
+    profile = []
+    for i in range(body_rings):                      # straight part, bottom -> body top
+        f = i / body_rings
+        profile.append((radius, z0 + body_height * f))
+    for j in range(dome_rings):                      # dome, starts at body top
+        a = (math.pi / 2.0) * (j / dome_rings)
+        profile.append((radius * math.cos(a), z0 + body_height + radius * math.sin(a)))
+    pole_z = z0 + total_h
+
+    bm = bmesh.new()
+    rings = []
+    for r, z in profile:
+        rings.append([
+            bm.verts.new((r * math.cos(2 * math.pi * k / segments),
+                          r * math.sin(2 * math.pi * k / segments), z))
+            for k in range(segments)
+        ])
+    pole = bm.verts.new((0.0, 0.0, pole_z))
+
+    for a, b in zip(rings, rings[1:]):
+        for k in range(segments):
+            k2 = (k + 1) % segments
+            bm.faces.new((a[k], a[k2], b[k2], b[k]))
+    for k in range(segments):
+        k2 = (k + 1) % segments
+        bm.faces.new((rings[-1][k], rings[-1][k2], pole))
+
+    bmesh.ops.recalc_face_normals(bm, faces=bm.faces[:])
+    bm.to_mesh(mesh)
+    bm.free()
+    for p in mesh.polygons:
+        p.use_smooth = True
+    mesh.update()
+
+
+def _build_from_settings(mesh, s):
+    build_hairnet_mesh(mesh, s.net_segments, s.net_dome_rings, s.net_body_rings,
+                       s.net_radius, s.net_body_height)
+
+
 class HAIR_OT_add_hairnet(Operator):
     bl_idname = "hair.add_hairnet"
     bl_label = "Add Hairnet"
-    bl_description = "Add a dome-shaped hairnet at the 3D cursor. Reshape it to match the hair volume"
+    bl_description = "Add a bird-cage hairnet at the 3D cursor using the settings below. Reshape it in Edit Mode like any mesh"
     bl_options = {'REGISTER', 'UNDO'}
-
-    radius: FloatProperty(name="Radius", default=0.11, min=0.001, unit='LENGTH')
 
     def execute(self, context):
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
-        bpy.ops.mesh.primitive_uv_sphere_add(
-            radius=self.radius, segments=32, ring_count=16,
-            location=context.scene.cursor.location,
-        )
-        net = context.active_object
-        net.name = "Hairnet"
-        net.data.name = "Hairnet"
+        s = context.scene.hair_tool
+        mesh = bpy.data.meshes.new("Hairnet")
+        _build_from_settings(mesh, s)
+        net = bpy.data.objects.new("Hairnet", mesh)
+        net.location = context.scene.cursor.location
+        context.collection.objects.link(net)
         net.display_type = 'WIRE'
         net.hide_render = True
-        net.show_in_front = False
-        context.scene.hair_tool.hairnet = net
-        self.report({'INFO'}, "Hairnet added. Edit it (proportional editing) to shape the hair volume.")
+        for o in context.selected_objects:
+            o.select_set(False)
+        net.select_set(True)
+        context.view_layer.objects.active = net
+        s.hairnet = net
+        return {'FINISHED'}
+
+
+class HAIR_OT_regenerate_hairnet(Operator):
+    bl_idname = "hair.regenerate_hairnet"
+    bl_label = "Regenerate Hairnet"
+    bl_description = "Rebuild the hairnet mesh from the settings. Manual shape edits are lost"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        net = context.scene.hair_tool.hairnet
+        return net is not None and context.mode == 'OBJECT'
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self, event, message="Rebuild the hairnet? Manual shape edits will be lost.")
+
+    def execute(self, context):
+        net = context.scene.hair_tool.hairnet
+        _build_from_settings(net.data, context.scene.hair_tool)
+        return {'FINISHED'}
+
+
+class HAIR_OT_toggle_hairnet(Operator):
+    bl_idname = "hair.toggle_hairnet"
+    bl_label = "Show / Hide Hairnet"
+    bl_description = "Show or hide the hairnet in the viewport (drawing still works while hidden)"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.hair_tool.hairnet is not None
+
+    def execute(self, context):
+        net = context.scene.hair_tool.hairnet
+        net.hide_set(not net.hide_get())
+        return {'FINISHED'}
+
+
+class HAIR_OT_edit_hairnet(Operator):
+    bl_idname = "hair.edit_hairnet"
+    bl_label = "Edit Hairnet"
+    bl_description = "Select the hairnet and enter Edit Mode to reshape it"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene.hair_tool.hairnet is not None
+
+    def execute(self, context):
+        net = context.scene.hair_tool.hairnet
+        if context.mode != 'OBJECT':
+            bpy.ops.object.mode_set(mode='OBJECT')
+        net.hide_set(False)
+        for o in context.selected_objects:
+            o.select_set(False)
+        net.select_set(True)
+        context.view_layer.objects.active = net
+        bpy.ops.object.mode_set(mode='EDIT')
         return {'FINISHED'}
 
 
@@ -475,51 +610,103 @@ class HAIR_PT_main(Panel):
     bl_category = "Maozao Hair"
 
     def draw(self, context):
+        self.layout.label(text="Hairnet > Draw > Strand Shape")
+
+
+class _SubPanel:
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'UI'
+    bl_category = "Maozao Hair"
+    bl_parent_id = "HAIR_PT_main"
+
+
+class HAIR_PT_hairnet(_SubPanel, Panel):
+    bl_label = "Hairnet"
+    bl_idname = "HAIR_PT_hairnet"
+    bl_order = 0
+
+    def draw(self, context):
         layout = self.layout
         s = context.scene.hair_tool
+        net = s.hairnet
 
-        box = layout.box()
-        box.label(text="1. Hairnet", icon='MESH_UVSPHERE')
-        box.prop(s, "hairnet", text="")
-        row = box.row(align=True)
+        layout.prop(s, "hairnet", text="")
+        row = layout.row(align=True)
         row.operator("hair.add_hairnet", icon='ADD')
-        row.operator("hair.set_hairnet", icon='EYEDROPPER')
+        row.operator("hair.set_hairnet", text="Use Active", icon='EYEDROPPER')
 
-        box = layout.box()
-        box.label(text="2. Draw", icon='GREASEPENCIL')
-        box.operator("hair.draw_strands", icon='BRUSH_DATA')
-        box.prop(s, "mirror_x")
-        box.prop(s, "surface_offset")
-        box.prop(s, "min_step")
+        if net is not None:
+            hidden = net.hide_get()
+            row = layout.row(align=True)
+            row.operator("hair.toggle_hairnet",
+                         text="Show" if hidden else "Hide",
+                         icon='HIDE_ON' if hidden else 'HIDE_OFF')
+            row.operator("hair.edit_hairnet", icon='EDITMODE_HLT')
 
-        box = layout.box()
-        box.label(text="3. Strand Shape", icon='CURVE_DATA')
-        box.prop(s, "point_count")
-        box.prop(s, "spline_type", text="")
-        col = box.column(align=True)
+        col = layout.column(align=True)
+        col.label(text="Grid")
+        col.prop(s, "net_segments")
+        col.prop(s, "net_dome_rings")
+        col.prop(s, "net_body_rings")
+        col = layout.column(align=True)
+        col.label(text="Size")
+        col.prop(s, "net_radius")
+        col.prop(s, "net_body_height")
+        layout.operator("hair.regenerate_hairnet", icon='FILE_REFRESH')
+
+
+class HAIR_PT_draw(_SubPanel, Panel):
+    bl_label = "Draw"
+    bl_idname = "HAIR_PT_draw"
+    bl_order = 1
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.hair_tool
+        layout.operator("hair.draw_strands", icon='BRUSH_DATA')
+        layout.prop(s, "mirror_x")
+        layout.prop(s, "surface_offset")
+        layout.prop(s, "min_step")
+
+
+class HAIR_PT_strand_shape(_SubPanel, Panel):
+    bl_label = "Strand Shape"
+    bl_idname = "HAIR_PT_strand_shape"
+    bl_order = 2
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.hair_tool
+        layout.prop(s, "point_count")
+        layout.prop(s, "spline_type", text="")
+        col = layout.column(align=True)
         col.prop(s, "root_width")
         col.prop(s, "mid_width")
         col.prop(s, "tip_width")
-        box.prop(s, "mid_position")
-        box.prop(s, "mid_random")
-        box.prop(s, "seed")
-        box.prop(s, "bevel_resolution")
-        box.prop(s, "only_selected")
-        box.operator("hair.rebuild_strands", icon='FILE_REFRESH')
-        box.operator("hair.clear_strands", icon='TRASH')
-
-        layout.label(text="Tip: in Edit Mode, Alt+S scales the", icon='INFO')
-        layout.label(text="radius of selected points (per-node width).")
+        layout.prop(s, "mid_position")
+        layout.prop(s, "mid_random")
+        layout.prop(s, "seed")
+        layout.prop(s, "bevel_resolution")
+        layout.prop(s, "only_selected")
+        layout.operator("hair.rebuild_strands", icon='FILE_REFRESH')
+        layout.operator("hair.clear_strands", icon='TRASH')
+        layout.label(text="Tip: Edit Mode Alt+S scales point radius", icon='INFO')
 
 
 classes = (
     HairToolSettings,
     HAIR_OT_add_hairnet,
+    HAIR_OT_regenerate_hairnet,
+    HAIR_OT_toggle_hairnet,
+    HAIR_OT_edit_hairnet,
     HAIR_OT_set_hairnet,
     HAIR_OT_draw_strands,
     HAIR_OT_rebuild,
     HAIR_OT_clear,
     HAIR_PT_main,
+    HAIR_PT_hairnet,
+    HAIR_PT_draw,
+    HAIR_PT_strand_shape,
 )
 
 
