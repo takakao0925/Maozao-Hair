@@ -34,6 +34,19 @@ def _thickness_mod_update(self, context):
     apply_thickness(context, create=False, weights=False)
 
 
+def sync_manual_from_sample(s):
+    """Make the manual Root/Mid/Tip numbers follow the sampled edge (numeric baseline)."""
+    mid = s.sampled_width * s.sample_multiplier
+    s.mid_width = mid
+    s.root_width = mid * s.root_ratio
+    s.tip_width = mid * s.tip_ratio
+
+
+def _sample_update(self, context):
+    if self.sample_done:
+        sync_manual_from_sample(self)
+
+
 def _thickness_weights_update(self, context):
     apply_thickness(context, create=False, weights=True)
 
@@ -116,25 +129,34 @@ class HairToolSettings(PropertyGroup):
         ],
         default='MANUAL',
     )
+    sample_done: BoolProperty(
+        name="Edge Sampled",
+        description="True once an edge has been selected for width sampling",
+        default=False,
+    )
     sampled_width: FloatProperty(
         name="Sampled Edge Length",
         description="Length of the edge you sampled (world units)",
         default=0.02, min=0.0, soft_max=0.2, unit='LENGTH', precision=4,
+        update=_sample_update,
     )
     sample_multiplier: FloatProperty(
         name="Width Multiplier",
         description="Widest width = sampled edge length x this factor",
         default=1.0, min=0.01, soft_max=4.0,
+        update=_sample_update,
     )
     root_ratio: FloatProperty(
         name="Root Ratio",
         description="Root width as a fraction of the widest width (Sample mode)",
         default=0.5, min=0.0, max=2.0, subtype='FACTOR',
+        update=_sample_update,
     )
     tip_ratio: FloatProperty(
         name="Tip Ratio",
         description="Tip width as a fraction of the widest width (Sample mode)",
         default=0.1, min=0.0, max=2.0, subtype='FACTOR',
+        update=_sample_update,
     )
     mid_position: FloatProperty(
         name="Mid Position",
@@ -340,7 +362,8 @@ def grid_from_ribbon(centers, sides, widths, cols):
 def get_strands_object(context, create=True):
     s = context.scene.hair_tool
     obj = s.strands
-    if obj is not None and obj.name in bpy.data.objects:
+    # ignore a stale pointer to the old curve-based strands from earlier versions
+    if obj is not None and obj.type == 'MESH' and obj.name in bpy.data.objects:
         return obj
     obj = bpy.data.objects.get(STRANDS_NAME)
     if obj is not None and obj.type == 'MESH':
@@ -751,6 +774,9 @@ class HAIR_OT_draw_strands(Operator):
         if context.mode != 'OBJECT':
             self.report({'ERROR'}, "Switch to Object Mode to draw strands")
             return {'CANCELLED'}
+        if s.width_mode == 'SAMPLE' and not s.sample_done:
+            self.report({'ERROR'}, "Select an edge for the width first (or switch Width Source to Manual)")
+            return {'CANCELLED'}
         self.area = context.area
         self.stroke = []        # world-space points
         self.normals = []       # world-space hairnet normals
@@ -919,14 +945,30 @@ class HAIR_OT_sample_width(Operator):
                 return {'RUNNING_MODAL'}   # missed the hairnet, keep waiting
             s = context.scene.hair_tool
             s.sampled_width = length
+            s.sample_done = True
             s.width_mode = 'SAMPLE'
+            sync_manual_from_sample(s)   # manual numbers now start from this edge size
             self.area.header_text_set(None)
+            context.area.tag_redraw()
             self.report({'INFO'}, f"Sampled edge length: {length * 1000:.2f} mm")
             return {'FINISHED'}
         return {'PASS_THROUGH'}
 
     def cancel(self, context):
         self.area.header_text_set(None)
+
+
+class HAIR_OT_clear_width_sample(Operator):
+    bl_idname = "hair.clear_width_sample"
+    bl_label = "Cancel Width Sample"
+    bl_description = "Stop sampling and go back to typing the widths manually"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        s = context.scene.hair_tool
+        s.sample_done = False
+        s.width_mode = 'MANUAL'
+        return {'FINISHED'}
 
 
 class HAIR_OT_rebuild(Operator):
@@ -1084,6 +1126,41 @@ class HAIR_PT_ribbon(_SubPanel, Panel):
     def draw(self, context):
         layout = self.layout
         s = context.scene.hair_tool
+
+        # --- width (above the draw button) ---
+        box = layout.box()
+        box.label(text="Hair Width", icon='ARROW_LEFTRIGHT')
+        box.prop(s, "width_mode", expand=True)
+        if s.width_mode == 'SAMPLE':
+            if not s.sample_done:
+                # hint disappears once an edge has actually been selected
+                hint = box.box()
+                hint.alert = True
+                hint.label(text="Select an edge on the hairnet", icon='INFO')
+                row = hint.row(align=True)
+                row.operator("hair.sample_width", text="Select Edge", icon='EYEDROPPER')
+                row.operator("hair.clear_width_sample", text="", icon='X')
+            else:
+                row = box.row(align=True)
+                row.prop(s, "sampled_width", text="Edge")
+                row.operator("hair.sample_width", text="", icon='EYEDROPPER')
+                row.operator("hair.clear_width_sample", text="", icon='X')
+                box.prop(s, "sample_multiplier")
+                col = box.column(align=True)
+                col.prop(s, "root_ratio")
+                col.prop(s, "tip_ratio")
+                root, mid, tip = effective_widths(s)
+                box.label(text=f"Widths: {root * 1000:.1f} / {mid * 1000:.1f} / {tip * 1000:.1f} mm")
+        else:
+            col = box.column(align=True)
+            col.prop(s, "root_width")
+            col.prop(s, "mid_width")
+            col.prop(s, "tip_width")
+            box.operator("hair.sample_width", text="Sample from Edge", icon='EYEDROPPER')
+        box.prop(s, "mid_position")
+        box.prop(s, "mid_random")
+
+        # --- draw ---
         layout.operator("hair.draw_strands", icon='BRUSH_DATA')
         layout.prop(s, "mirror_x")
         col = layout.column(align=True)
@@ -1095,25 +1172,6 @@ class HAIR_PT_ribbon(_SubPanel, Panel):
         col = layout.column(align=True)
         col.prop(s, "point_count")
         col.prop(s, "width_segments")
-        layout.prop(s, "width_mode", expand=True)
-        if s.width_mode == 'SAMPLE':
-            row = layout.row(align=True)
-            row.prop(s, "sampled_width", text="Edge")
-            row.operator("hair.sample_width", text="", icon='EYEDROPPER')
-            layout.prop(s, "sample_multiplier")
-            col = layout.column(align=True)
-            col.prop(s, "root_ratio")
-            col.prop(s, "tip_ratio")
-            root, mid, tip = effective_widths(s)
-            layout.label(text=f"Widths: {root * 1000:.1f} / {mid * 1000:.1f} / {tip * 1000:.1f} mm")
-        else:
-            col = layout.column(align=True)
-            col.prop(s, "root_width")
-            col.prop(s, "mid_width")
-            col.prop(s, "tip_width")
-            layout.operator("hair.sample_width", icon='EYEDROPPER')
-        layout.prop(s, "mid_position")
-        layout.prop(s, "mid_random")
         layout.prop(s, "seed")
         layout.prop(s, "only_selected")
         layout.operator("hair.rebuild_strands", icon='FILE_REFRESH')
@@ -1153,6 +1211,7 @@ classes = (
     HAIR_OT_set_hairnet,
     HAIR_OT_draw_strands,
     HAIR_OT_sample_width,
+    HAIR_OT_clear_width_sample,
     HAIR_OT_rebuild,
     HAIR_OT_clear,
     HAIR_OT_add_thickness,
