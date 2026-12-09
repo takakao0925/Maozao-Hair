@@ -5,7 +5,6 @@ import bmesh
 import bpy
 from bpy.props import (
     BoolProperty,
-    EnumProperty,
     FloatProperty,
     IntProperty,
     PointerProperty,
@@ -14,7 +13,28 @@ from bpy.types import Operator, Panel, PropertyGroup
 from bpy_extras import view3d_utils
 from mathutils import Vector
 
-STRANDS_NAME = "Hair_Strands"
+STRANDS_NAME = "Hair_Ribbons"
+VGROUP_NAME = "HairThickness"
+MOD_NAME = "Hair Thickness"
+
+# per-vertex attributes written on the ribbon mesh
+ATTR_STRAND = "hair_strand"   # int   strand id
+ATTR_ROW = "hair_row"         # int   row index along the strand (root -> tip)
+ATTR_COL = "hair_col"         # int   column index across the width
+ATTR_U = "hair_u"             # float -1..1 across the width
+ATTR_T = "hair_t"             # float 0..1 along the strand
+
+
+# ----------------------------------------------------------------------------
+# Thickness callbacks (defined before settings)
+# ----------------------------------------------------------------------------
+
+def _thickness_mod_update(self, context):
+    apply_thickness(context, create=False, weights=False)
+
+
+def _thickness_weights_update(self, context):
+    apply_thickness(context, create=False, weights=True)
 
 
 # ----------------------------------------------------------------------------
@@ -33,8 +53,8 @@ class HairToolSettings(PropertyGroup):
         poll=_mesh_poll,
     )
     strands: PointerProperty(
-        name="Strands",
-        description="Curve object that holds the drawn strands",
+        name="Ribbons",
+        description="Mesh object that holds the drawn hair ribbons",
         type=bpy.types.Object,
     )
 
@@ -63,35 +83,33 @@ class HairToolSettings(PropertyGroup):
         default=0.08, min=0.0, soft_max=1.0, unit='LENGTH',
     )
 
+    # --- step 1: ribbon ---
     point_count: IntProperty(
-        name="Points per Strand",
-        description="Number of control points on each strand",
+        name="Rows per Strand",
+        description="Number of vertex rows along each ribbon (root to tip)",
         default=8, min=2, max=64,
     )
-    spline_type: EnumProperty(
-        name="Curve Type",
-        items=[
-            ('NURBS', "Smooth (NURBS)", "Smooth curve, points guide the shape"),
-            ('POLY', "Poly", "Straight segments between points, points lie on the stroke"),
-        ],
-        default='NURBS',
+    width_segments: IntProperty(
+        name="Width Segments",
+        description="Quads across the ribbon width (2 or more lets the thickness profile curve)",
+        default=2, min=1, max=16,
     )
-
     root_width: FloatProperty(
-        name="Root Width", description="Radius at the root of the strand",
-        default=0.004, min=0.0, soft_max=0.05, unit='LENGTH', precision=4,
+        name="Root Width", description="Full ribbon width at the root",
+        default=0.010, min=0.0, soft_max=0.1, unit='LENGTH', precision=4,
     )
     mid_width: FloatProperty(
-        name="Mid Width", description="Radius at the thickest point",
-        default=0.008, min=0.0, soft_max=0.05, unit='LENGTH', precision=4,
+        name="Mid Width", description="Full ribbon width at the widest point",
+        default=0.020, min=0.0, soft_max=0.1, unit='LENGTH', precision=4,
     )
     tip_width: FloatProperty(
-        name="Tip Width", description="Radius at the tip",
-        default=0.0005, min=0.0, soft_max=0.05, unit='LENGTH', precision=4,
+        name="Tip Width",
+        description="Full ribbon width at the tip (kept above zero so faces stay quads)",
+        default=0.002, min=0.0, soft_max=0.1, unit='LENGTH', precision=4,
     )
     mid_position: FloatProperty(
         name="Mid Position",
-        description="Where along the strand the thickest point sits (0 = root, 1 = tip)",
+        description="Where along the strand the widest point sits (0 = root, 1 = tip)",
         default=0.4, min=0.05, max=0.95, subtype='FACTOR',
     )
     mid_random: FloatProperty(
@@ -103,8 +121,13 @@ class HairToolSettings(PropertyGroup):
 
     surface_offset: FloatProperty(
         name="Surface Offset",
-        description="Lift strands off the hairnet along its normal",
+        description="Lift ribbons off the hairnet along its normal",
         default=0.002, soft_min=-0.05, soft_max=0.05, unit='LENGTH', precision=4,
+    )
+    smooth_iter: IntProperty(
+        name="Smoothing",
+        description="Smoothing passes applied to the drawn centerline",
+        default=3, min=0, max=20,
     )
     min_step: IntProperty(
         name="Sample Spacing (px)",
@@ -116,19 +139,40 @@ class HairToolSettings(PropertyGroup):
         description="Also create a mirrored strand across the world X axis",
         default=False,
     )
-    bevel_resolution: IntProperty(
-        name="Roundness", description="Bevel resolution of the strand cross-section",
-        default=2, min=0, max=8,
-    )
     only_selected: BoolProperty(
         name="Selected Only",
-        description="Rebuild only strands with selected points (Edit Mode selection); all if none",
+        description="Rebuild only ribbons with selected vertices; all if none",
         default=True,
+    )
+
+    # --- step 2: thickness ---
+    thickness: FloatProperty(
+        name="Thickness", description="Maximum thickness (at the ribbon center)",
+        default=0.004, min=0.0, soft_max=0.05, unit='LENGTH', precision=4,
+        update=_thickness_mod_update,
+    )
+    edge_thickness: FloatProperty(
+        name="Edge Thickness",
+        description="Thickness at the ribbon edges as a fraction of the maximum (0 = razor thin)",
+        default=0.05, min=0.0, max=1.0, subtype='FACTOR',
+        update=_thickness_mod_update,
+    )
+    profile_power: FloatProperty(
+        name="Profile Shape",
+        description="Cross-section shape. 1 = pointed (diamond), 2 = rounded, higher = flat top with thin edges",
+        default=2.0, min=0.5, max=8.0,
+        update=_thickness_weights_update,
+    )
+    tip_thin: FloatProperty(
+        name="Thinner at Tip",
+        description="Make the thickness fade towards the tip of each strand",
+        default=0.5, min=0.0, max=1.0, subtype='FACTOR',
+        update=_thickness_weights_update,
     )
 
 
 # ----------------------------------------------------------------------------
-# Core helpers (no UI, usable from scripts/tests)
+# Math helpers
 # ----------------------------------------------------------------------------
 
 def smoothstep(x):
@@ -137,32 +181,78 @@ def smoothstep(x):
 
 
 def width_profile(t, root, mid, tip, mid_pos):
-    """Radius at normalized position t (0 root, 1 tip)."""
+    """Full width at normalized position t (0 root, 1 tip)."""
     if t <= mid_pos:
-        return root + (mid - root) * smoothstep(t / mid_pos)
-    return mid + (tip - mid) * smoothstep((t - mid_pos) / (1.0 - mid_pos))
+        w = root + (mid - root) * smoothstep(t / mid_pos)
+    else:
+        w = mid + (tip - mid) * smoothstep((t - mid_pos) / (1.0 - mid_pos))
+    return max(w, 1e-5)
 
 
-def resample_polyline(points, count):
-    """Resample a list of Vectors to `count` points evenly spaced by arc length."""
-    if len(points) == 1:
-        return [points[0].copy() for _ in range(count)]
+def smooth_polyline(pts, iters):
+    pts = [p.copy() for p in pts]
+    for _ in range(iters):
+        if len(pts) < 3:
+            break
+        new = [pts[0]]
+        for i in range(1, len(pts) - 1):
+            new.append((pts[i - 1] + pts[i] * 2.0 + pts[i + 1]) * 0.25)
+        new.append(pts[-1])
+        pts = new
+    return pts
+
+
+def resample_multi(points, count, *extras):
+    """Resample `points` to `count` rows evenly spaced by arc length.
+
+    `extras` are same-length lists of Vectors interpolated with the same parameters.
+    Returns [points, *extras] resampled.
+    """
+    n = len(points)
     lengths = [0.0]
     for a, b in zip(points, points[1:]):
         lengths.append(lengths[-1] + (b - a).length)
     total = lengths[-1]
-    if total <= 1e-9:
-        return [points[0].copy() for _ in range(count)]
-    out = []
+    lists = [points] + list(extras)
+    if n == 1 or total <= 1e-9:
+        return [[l[0].copy() for _ in range(count)] for l in lists]
+    out = [[] for _ in lists]
     j = 0
     for i in range(count):
         target = total * i / (count - 1)
-        while j < len(lengths) - 2 and lengths[j + 1] < target:
+        while j < n - 2 and lengths[j + 1] < target:
             j += 1
         seg = lengths[j + 1] - lengths[j]
         f = 0.0 if seg <= 1e-12 else (target - lengths[j]) / seg
-        out.append(points[j].lerp(points[j + 1], f))
+        for k, l in enumerate(lists):
+            out[k].append(l[j].lerp(l[j + 1], f))
     return out
+
+
+def ribbon_sides(centers, normals):
+    """Side vector per row: S = T x N (so the face normal S x T equals N)."""
+    n = len(centers)
+    sides = []
+    for i in range(n):
+        a = centers[max(i - 1, 0)]
+        b = centers[min(i + 1, n - 1)]
+        t = b - a
+        if t.length < 1e-9:
+            t = Vector((0, 0, -1))
+        t.normalize()
+        nrm = normals[i].copy()
+        nrm = nrm - t * t.dot(nrm)
+        if nrm.length < 1e-6:
+            nrm = Vector((0, 0, 1)) - t * t.z
+            if nrm.length < 1e-6:
+                nrm = Vector((1, 0, 0))
+        nrm.normalize()
+        s = t.cross(nrm)
+        if s.length < 1e-9:
+            s = Vector((1, 0, 0))
+        s.normalize()
+        sides.append(s)
+    return sides
 
 
 def strand_widths(s, count, rng):
@@ -174,108 +264,242 @@ def strand_widths(s, count, rng):
     ]
 
 
+def grid_from_ribbon(centers, sides, widths, cols):
+    """rows x cols grid of positions across the ribbon."""
+    grid = []
+    for c, s, w in zip(centers, sides, widths):
+        row = []
+        for k in range(cols):
+            u = -1.0 + 2.0 * k / (cols - 1)
+            row.append(c + s * (w * 0.5 * u))
+        grid.append(row)
+    return grid
+
+
+# ----------------------------------------------------------------------------
+# Ribbon mesh storage
+# ----------------------------------------------------------------------------
+
 def get_strands_object(context, create=True):
     s = context.scene.hair_tool
     obj = s.strands
     if obj is not None and obj.name in bpy.data.objects:
         return obj
     obj = bpy.data.objects.get(STRANDS_NAME)
-    if obj is not None and obj.type == 'CURVE':
+    if obj is not None and obj.type == 'MESH':
         s.strands = obj
         return obj
     if not create:
         return None
-    cu = bpy.data.curves.new(STRANDS_NAME, 'CURVE')
-    cu.dimensions = '3D'
-    cu.bevel_depth = 1.0  # real width comes from per-point radius
-    cu.use_fill_caps = True
-    cu.resolution_u = 6
-    obj = bpy.data.objects.new(STRANDS_NAME, cu)
+    me = bpy.data.meshes.new(STRANDS_NAME)
+    obj = bpy.data.objects.new(STRANDS_NAME, me)
     context.collection.objects.link(obj)
     s.strands = obj
     return obj
 
 
-def apply_curve_settings(obj, s):
-    cu = obj.data
-    cu.bevel_depth = 1.0
-    cu.bevel_resolution = s.bevel_resolution
+def _layers(bm):
+    def get_or_new(coll, name):
+        return coll.get(name) or coll.new(name)
+    return (
+        get_or_new(bm.verts.layers.int, ATTR_STRAND),
+        get_or_new(bm.verts.layers.int, ATTR_ROW),
+        get_or_new(bm.verts.layers.int, ATTR_COL),
+        get_or_new(bm.verts.layers.float, ATTR_U),
+        get_or_new(bm.verts.layers.float, ATTR_T),
+    )
 
 
-def _add_spline(cu, kind, coords, radii):
-    sp = cu.splines.new(kind)
-    sp.points.add(len(coords) - 1)
-    for p, c, r in zip(sp.points, coords, radii):
-        p.co = (c.x, c.y, c.z, 1.0)
-        p.radius = r
-    if kind == 'NURBS':
-        sp.order_u = min(4, len(coords))
-        sp.use_endpoint_u = True
-        sp.resolution_u = 6
-    sp.use_smooth = True
-    return sp
+def _add_grid(bm, layers, grid, strand_id):
+    l_sid, l_row, l_col, l_u, l_t = layers
+    rows = len(grid)
+    cols = len(grid[0])
+    verts = []
+    for r, row in enumerate(grid):
+        vrow = []
+        for c, p in enumerate(row):
+            v = bm.verts.new(p)
+            v[l_sid] = strand_id
+            v[l_row] = r
+            v[l_col] = c
+            v[l_u] = -1.0 + 2.0 * c / (cols - 1)
+            v[l_t] = r / (rows - 1)
+            vrow.append(v)
+        verts.append(vrow)
+    for r in range(rows - 1):
+        for c in range(cols - 1):
+            bm.faces.new((verts[r][c], verts[r][c + 1], verts[r + 1][c + 1], verts[r + 1][c]))
 
 
-def create_strand(context, world_points, rng=None):
-    """Create one strand from stroke points given in world space."""
+def _next_strand_id(me):
+    attr = me.attributes.get(ATTR_STRAND)
+    if attr is None or len(me.vertices) == 0:
+        return 0
+    return max(d.value for d in attr.data) + 1
+
+
+def create_strand(context, world_points, world_normals, rng=None):
+    """Create one flat ribbon from a drawn centerline given in world space."""
     s = context.scene.hair_tool
     obj = get_strands_object(context)
-    apply_curve_settings(obj, s)
-    rng = rng or random.Random(s.seed + len(obj.data.splines))
-    inv = obj.matrix_world.inverted()
-    local = [inv @ p for p in world_points]
-    pts = resample_polyline(local, s.point_count)
-    radii = strand_widths(s, s.point_count, rng)
-    _add_spline(obj.data, s.spline_type, pts, radii)
+    me = obj.data
+    sid = _next_strand_id(me)
+    rng = rng or random.Random(s.seed + sid)
+
+    mw = obj.matrix_world
+    inv = mw.inverted()
+    n_mat = mw.to_3x3().transposed()
+    pts = [inv @ p for p in world_points]
+    nrm = [(n_mat @ n).normalized() for n in world_normals]
+
+    pts = smooth_polyline(pts, s.smooth_iter)
+    centers, normals = resample_multi(pts, s.point_count, nrm)
+    normals = [n.normalized() if n.length > 1e-9 else Vector((0, 0, 1)) for n in normals]
+    sides = ribbon_sides(centers, normals)
+    widths = strand_widths(s, s.point_count, rng)
+    cols = s.width_segments + 1
+    grid = grid_from_ribbon(centers, sides, widths, cols)
+
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    layers = _layers(bm)
+    _add_grid(bm, layers, grid, sid)
+    bm.to_mesh(me)
+    bm.free()
+    me.update()
+    if obj.modifiers.get(MOD_NAME):
+        update_thickness_weights(obj, s)
     return obj
 
 
-def _spline_selected(sp):
-    pts = sp.bezier_points if sp.type == 'BEZIER' else sp.points
-    return any(p.select for p in pts)
+def _collect_grids(me):
+    """Return {strand_id: rows x cols positions}, dropping strands with missing vertices."""
+    a_sid = me.attributes.get(ATTR_STRAND)
+    if a_sid is None:
+        return {}
+    a_row = me.attributes[ATTR_ROW]
+    a_col = me.attributes[ATTR_COL]
+    cells = {}
+    for i, v in enumerate(me.vertices):
+        sid = a_sid.data[i].value
+        cells.setdefault(sid, {})[(a_row.data[i].value, a_col.data[i].value)] = v.co.copy()
+    grids = {}
+    for sid, d in cells.items():
+        rows = max(r for r, _ in d) + 1
+        cols = max(c for _, c in d) + 1
+        if len(d) != rows * cols or rows < 2 or cols < 2:
+            continue
+        grids[sid] = [[d[(r, c)] for c in range(cols)] for r in range(rows)]
+    return grids
+
+
+def _selected_strand_ids(me):
+    a_sid = me.attributes.get(ATTR_STRAND)
+    if a_sid is None:
+        return set()
+    return {a_sid.data[i].value for i, v in enumerate(me.vertices) if v.select}
 
 
 def rebuild_strands(context, only_selected):
-    """Re-resample point count and re-apply width profile on existing strands."""
+    """Re-resample rows and re-apply the width profile on existing ribbons."""
     s = context.scene.hair_tool
     obj = get_strands_object(context, create=False)
     if obj is None:
         return 0
-    cu = obj.data
-    apply_curve_settings(obj, s)
+    me = obj.data
+    grids = _collect_grids(me)
+    if not grids:
+        return 0
+    selected = _selected_strand_ids(me) if only_selected else set()
+    targets = selected if selected else set(grids)
 
-    splines = list(cu.splines)
-    if only_selected and any(_spline_selected(sp) for sp in splines):
-        flags = [_spline_selected(sp) for sp in splines]
-    else:
-        flags = [True] * len(splines)
-
-    stored = []
-    for sp, rebuild in zip(splines, flags):
-        if sp.type == 'BEZIER':
-            coords = [p.co.copy() for p in sp.bezier_points]
-            radii = [p.radius for p in sp.bezier_points]
-            kind = 'POLY'
-        else:
-            coords = [Vector(p.co[:3]) for p in sp.points]
-            radii = [p.radius for p in sp.points]
-            kind = sp.type
-        stored.append((kind, coords, radii, rebuild))
-
-    cu.splines.clear()
+    new_cols = s.width_segments + 1
+    out = {}
     count = 0
-    for i, (kind, coords, radii, rebuild) in enumerate(stored):
-        if rebuild:
-            coords = resample_polyline(coords, s.point_count)
-            radii = strand_widths(s, s.point_count, random.Random(s.seed + i))
-            kind = s.spline_type
-            count += 1
-        _add_spline(cu, kind, coords, radii)
+    for sid, grid in sorted(grids.items()):
+        if sid not in targets:
+            out[sid] = grid
+            continue
+        cols = len(grid[0])
+        centers, sides = [], []
+        prev = Vector((1, 0, 0))
+        for row in grid:
+            centers.append(sum(row, Vector()) / cols)
+            sv = row[-1] - row[0]
+            if sv.length > 1e-7:
+                prev = sv.normalized()
+            sides.append(prev.copy())
+        centers, sides = resample_multi(centers, s.point_count, sides)
+        sides = [sv.normalized() if sv.length > 1e-9 else Vector((1, 0, 0)) for sv in sides]
+        widths = strand_widths(s, s.point_count, random.Random(s.seed + sid))
+        out[sid] = grid_from_ribbon(centers, sides, widths, new_cols)
+        count += 1
+
+    bm = bmesh.new()
+    layers = _layers(bm)
+    for sid, grid in sorted(out.items()):
+        _add_grid(bm, layers, grid, sid)
+    me.clear_geometry()
+    bm.to_mesh(me)
+    bm.free()
+    me.update()
+    if obj.modifiers.get(MOD_NAME):
+        update_thickness_weights(obj, s)
     return count
 
 
+# ----------------------------------------------------------------------------
+# Thickness (vertex-group driven Solidify)
+# ----------------------------------------------------------------------------
+
+def update_thickness_weights(obj, s):
+    """Weight 1 at the ribbon center, falling towards the edges by the profile shape."""
+    me = obj.data
+    a_u = me.attributes.get(ATTR_U)
+    a_t = me.attributes.get(ATTR_T)
+    if a_u is None or a_t is None:
+        return False
+    vg = obj.vertex_groups.get(VGROUP_NAME) or obj.vertex_groups.new(name=VGROUP_NAME)
+    p = s.profile_power
+    for i in range(len(me.vertices)):
+        u = abs(a_u.data[i].value)
+        t = a_t.data[i].value
+        w = max(0.0, 1.0 - u ** p)
+        w *= 1.0 - s.tip_thin * smoothstep(t) ** 2
+        vg.add([i], w, 'REPLACE')
+    return True
+
+
+def apply_thickness(context, create, weights):
+    s = context.scene.hair_tool
+    obj = get_strands_object(context, create=False)
+    if obj is None:
+        return None
+    mod = obj.modifiers.get(MOD_NAME)
+    if mod is None:
+        if not create:
+            return None
+        mod = obj.modifiers.new(MOD_NAME, 'SOLIDIFY')
+        weights = True
+    if weights:
+        if not update_thickness_weights(obj, s):
+            return None
+    mod.solidify_mode = 'EXTRUDE'
+    mod.offset = 0.0
+    mod.use_rim = True
+    mod.use_even_offset = True
+    mod.thickness = s.thickness
+    mod.vertex_group = VGROUP_NAME
+    mod.thickness_vertex_group = s.edge_thickness
+    return mod
+
+
+# ----------------------------------------------------------------------------
+# Hairnet
+# ----------------------------------------------------------------------------
+
 def raycast_hairnet(context, region, rv3d, coord, offset):
-    """Raycast mouse coord onto the hairnet. Returns world position or None."""
+    """Raycast mouse coord onto the hairnet. Returns (world position, world normal) or None."""
     s = context.scene.hair_tool
     net = s.hairnet
     origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
@@ -289,12 +513,11 @@ def raycast_hairnet(context, region, rv3d, coord, offset):
         return None
     world_loc = mw @ loc
     world_nrm = (inv.to_3x3().transposed() @ nrm).normalized()
-    return world_loc + world_nrm * offset
+    # keep the normal facing the viewer so ribbons never flip inside-out
+    if world_nrm.dot(direction) > 0:
+        world_nrm = -world_nrm
+    return world_loc + world_nrm * offset, world_nrm
 
-
-# ----------------------------------------------------------------------------
-# Operators
-# ----------------------------------------------------------------------------
 
 def build_hairnet_mesh(mesh, segments, dome_rings, body_rings, radius, body_height):
     """Bird-cage hairnet: straight cylinder body + rounded dome, open at the bottom.
@@ -305,12 +528,11 @@ def build_hairnet_mesh(mesh, segments, dome_rings, body_rings, radius, body_heig
     total_h = body_height + radius
     z0 = -total_h / 2.0
 
-    # ring profile: (ring radius, z) from the open bottom edge up to just below the pole
     profile = []
-    for i in range(body_rings):                      # straight part, bottom -> body top
+    for i in range(body_rings):
         f = i / body_rings
         profile.append((radius, z0 + body_height * f))
-    for j in range(dome_rings):                      # dome, starts at body top
+    for j in range(dome_rings):
         a = (math.pi / 2.0) * (j / dome_rings)
         profile.append((radius * math.cos(a), z0 + body_height + radius * math.sin(a)))
     pole_z = z0 + total_h
@@ -345,6 +567,10 @@ def _build_from_settings(mesh, s):
     build_hairnet_mesh(mesh, s.net_segments, s.net_dome_rings, s.net_body_rings,
                        s.net_radius, s.net_body_height)
 
+
+# ----------------------------------------------------------------------------
+# Operators
+# ----------------------------------------------------------------------------
 
 class HAIR_OT_add_hairnet(Operator):
     bl_idname = "hair.add_hairnet"
@@ -449,9 +675,9 @@ class HAIR_OT_set_hairnet(Operator):
 
 class HAIR_OT_draw_strands(Operator):
     bl_idname = "hair.draw_strands"
-    bl_label = "Draw Strands"
+    bl_label = "Draw Centerline"
     bl_description = (
-        "Drag with the left mouse button on the hairnet to draw strands. "
+        "Drag with the left mouse button on the hairnet to draw a strand centerline. "
         "Alt/Middle mouse/Wheel navigate. Right click, Esc or Enter to finish"
     )
     bl_options = {'REGISTER', 'UNDO'}
@@ -470,6 +696,7 @@ class HAIR_OT_draw_strands(Operator):
             return {'CANCELLED'}
         self.area = context.area
         self.stroke = []        # world-space points
+        self.normals = []       # world-space hairnet normals
         self.last_px = None
         self.drawing = False
         self.drawn = 0
@@ -477,10 +704,9 @@ class HAIR_OT_draw_strands(Operator):
         self._set_header(context)
         return {'RUNNING_MODAL'}
 
-    # -- helpers --
     def _set_header(self, context):
         self.area.header_text_set(
-            "Hair draw: LMB drag on hairnet = strand | Alt/MMB/Wheel = navigate | RMB/Esc/Enter = finish"
+            "Hair draw: LMB drag on hairnet = centerline | Alt/MMB/Wheel = navigate | RMB/Esc/Enter = finish"
         )
 
     def _finish(self, context):
@@ -503,25 +729,30 @@ class HAIR_OT_draw_strands(Operator):
             dy = coord[1] - self.last_px[1]
             if dx * dx + dy * dy < s.min_step ** 2:
                 return
-        pos = raycast_hairnet(context, region, rv3d, coord, s.surface_offset)
-        if pos is not None:
-            self.stroke.append(pos)
+        hit = raycast_hairnet(context, region, rv3d, coord, s.surface_offset)
+        if hit is not None:
+            self.stroke.append(hit[0])
+            self.normals.append(hit[1])
             self.last_px = coord
 
     def _commit(self, context):
         s = context.scene.hair_tool
         if len(self.stroke) >= 2:
-            create_strand(context, self.stroke)
+            create_strand(context, self.stroke, self.normals)
             self.drawn += 1
             if s.mirror_x:
-                create_strand(context, [Vector((-p.x, p.y, p.z)) for p in self.stroke])
+                create_strand(
+                    context,
+                    [Vector((-p.x, p.y, p.z)) for p in self.stroke],
+                    [Vector((-n.x, n.y, n.z)) for n in self.normals],
+                )
             bpy.ops.ed.undo_push(message="Draw hair strand")
             context.area.tag_redraw()
         self.stroke = []
+        self.normals = []
         self.last_px = None
         self.drawing = False
 
-    # -- modal --
     def modal(self, context, event):
         # Let navigation through (Alt covers Industry Compatible keymap)
         if (event.alt or event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
@@ -532,6 +763,7 @@ class HAIR_OT_draw_strands(Operator):
         if event.type in {'ESC', 'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS':
             if self.drawing and event.type == 'ESC':
                 self.stroke = []
+                self.normals = []
                 self.drawing = False
                 return {'RUNNING_MODAL'}
             return self._finish(context)
@@ -546,6 +778,7 @@ class HAIR_OT_draw_strands(Operator):
                     return {'PASS_THROUGH'}
                 self.drawing = True
                 self.stroke = []
+                self.normals = []
                 self.last_px = None
                 self._sample(context, event, region)
                 return {'RUNNING_MODAL'}
@@ -567,8 +800,8 @@ class HAIR_OT_draw_strands(Operator):
 
 class HAIR_OT_rebuild(Operator):
     bl_idname = "hair.rebuild_strands"
-    bl_label = "Apply Points & Width"
-    bl_description = "Re-resample strands to the point count and re-apply the width profile"
+    bl_label = "Apply Rows & Width"
+    bl_description = "Re-resample ribbons to the row count / width segments and re-apply the width profile"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -577,13 +810,13 @@ class HAIR_OT_rebuild(Operator):
 
     def execute(self, context):
         n = rebuild_strands(context, context.scene.hair_tool.only_selected)
-        self.report({'INFO'}, f"Rebuilt {n} strand(s)")
+        self.report({'INFO'}, f"Rebuilt {n} ribbon(s)")
         return {'FINISHED'}
 
 
 class HAIR_OT_clear(Operator):
     bl_idname = "hair.clear_strands"
-    bl_label = "Clear All Strands"
+    bl_label = "Clear All Ribbons"
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -594,7 +827,64 @@ class HAIR_OT_clear(Operator):
         return context.window_manager.invoke_confirm(self, event)
 
     def execute(self, context):
-        get_strands_object(context, create=False).data.splines.clear()
+        get_strands_object(context, create=False).data.clear_geometry()
+        return {'FINISHED'}
+
+
+class HAIR_OT_add_thickness(Operator):
+    bl_idname = "hair.add_thickness"
+    bl_label = "Add / Update Thickness"
+    bl_description = "Add a Solidify modifier driven by a vertex group: thin edges, thick center"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = get_strands_object(context, create=False)
+        return context.mode == 'OBJECT' and obj is not None and len(obj.data.vertices) > 0
+
+    def execute(self, context):
+        mod = apply_thickness(context, create=True, weights=True)
+        if mod is None:
+            self.report({'ERROR'}, "No ribbons found. Draw some centerlines first")
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class HAIR_OT_remove_thickness(Operator):
+    bl_idname = "hair.remove_thickness"
+    bl_label = "Remove Thickness"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = get_strands_object(context, create=False)
+        return context.mode == 'OBJECT' and obj is not None and obj.modifiers.get(MOD_NAME) is not None
+
+    def execute(self, context):
+        obj = get_strands_object(context, create=False)
+        obj.modifiers.remove(obj.modifiers[MOD_NAME])
+        return {'FINISHED'}
+
+
+class HAIR_OT_bake_thickness(Operator):
+    bl_idname = "hair.bake_thickness"
+    bl_label = "Apply Thickness (Bake)"
+    bl_description = "Apply the thickness modifier into real quad geometry. Further ribbon edits then need a new draw"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = get_strands_object(context, create=False)
+        return context.mode == 'OBJECT' and obj is not None and obj.modifiers.get(MOD_NAME) is not None
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self, event, message="Bake thickness into the mesh? The thickness sliders stop working afterwards.")
+
+    def execute(self, context):
+        obj = get_strands_object(context, create=False)
+        with context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
+            bpy.ops.object.modifier_apply(modifier=MOD_NAME)
         return {'FINISHED'}
 
 
@@ -610,7 +900,7 @@ class HAIR_PT_main(Panel):
     bl_category = "Maozao Hair"
 
     def draw(self, context):
-        self.layout.label(text="Hairnet > Draw > Strand Shape")
+        self.layout.label(text="Hairnet > Ribbon > Thickness")
 
 
 class _SubPanel:
@@ -655,9 +945,9 @@ class HAIR_PT_hairnet(_SubPanel, Panel):
         layout.operator("hair.regenerate_hairnet", icon='FILE_REFRESH')
 
 
-class HAIR_PT_draw(_SubPanel, Panel):
-    bl_label = "Draw"
-    bl_idname = "HAIR_PT_draw"
+class HAIR_PT_ribbon(_SubPanel, Panel):
+    bl_label = "Step 1: Ribbon"
+    bl_idname = "HAIR_PT_ribbon"
     bl_order = 1
 
     def draw(self, context):
@@ -665,20 +955,15 @@ class HAIR_PT_draw(_SubPanel, Panel):
         s = context.scene.hair_tool
         layout.operator("hair.draw_strands", icon='BRUSH_DATA')
         layout.prop(s, "mirror_x")
-        layout.prop(s, "surface_offset")
-        layout.prop(s, "min_step")
+        col = layout.column(align=True)
+        col.prop(s, "surface_offset")
+        col.prop(s, "smooth_iter")
+        col.prop(s, "min_step")
 
-
-class HAIR_PT_strand_shape(_SubPanel, Panel):
-    bl_label = "Strand Shape"
-    bl_idname = "HAIR_PT_strand_shape"
-    bl_order = 2
-
-    def draw(self, context):
-        layout = self.layout
-        s = context.scene.hair_tool
-        layout.prop(s, "point_count")
-        layout.prop(s, "spline_type", text="")
+        layout.separator()
+        col = layout.column(align=True)
+        col.prop(s, "point_count")
+        col.prop(s, "width_segments")
         col = layout.column(align=True)
         col.prop(s, "root_width")
         col.prop(s, "mid_width")
@@ -686,11 +971,33 @@ class HAIR_PT_strand_shape(_SubPanel, Panel):
         layout.prop(s, "mid_position")
         layout.prop(s, "mid_random")
         layout.prop(s, "seed")
-        layout.prop(s, "bevel_resolution")
         layout.prop(s, "only_selected")
         layout.operator("hair.rebuild_strands", icon='FILE_REFRESH')
         layout.operator("hair.clear_strands", icon='TRASH')
-        layout.label(text="Tip: Edit Mode Alt+S scales point radius", icon='INFO')
+
+
+class HAIR_PT_thickness(_SubPanel, Panel):
+    bl_label = "Step 2: Thickness"
+    bl_idname = "HAIR_PT_thickness"
+    bl_order = 2
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.hair_tool
+        obj = get_strands_object(context, create=False)
+        has_mod = obj is not None and obj.modifiers.get(MOD_NAME) is not None
+
+        layout.operator("hair.add_thickness",
+                        text="Update Thickness" if has_mod else "Add Thickness",
+                        icon='MOD_SOLIDIFY')
+        col = layout.column(align=True)
+        col.prop(s, "thickness")
+        col.prop(s, "edge_thickness")
+        col.prop(s, "profile_power")
+        col.prop(s, "tip_thin")
+        row = layout.row(align=True)
+        row.operator("hair.bake_thickness", icon='CHECKMARK')
+        row.operator("hair.remove_thickness", text="Remove", icon='X')
 
 
 classes = (
@@ -703,10 +1010,13 @@ classes = (
     HAIR_OT_draw_strands,
     HAIR_OT_rebuild,
     HAIR_OT_clear,
+    HAIR_OT_add_thickness,
+    HAIR_OT_remove_thickness,
+    HAIR_OT_bake_thickness,
     HAIR_PT_main,
     HAIR_PT_hairnet,
-    HAIR_PT_draw,
-    HAIR_PT_strand_shape,
+    HAIR_PT_ribbon,
+    HAIR_PT_thickness,
 )
 
 
