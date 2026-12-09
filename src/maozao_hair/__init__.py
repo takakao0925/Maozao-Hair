@@ -5,6 +5,7 @@ import bmesh
 import bpy
 from bpy.props import (
     BoolProperty,
+    EnumProperty,
     FloatProperty,
     IntProperty,
     PointerProperty,
@@ -106,6 +107,34 @@ class HairToolSettings(PropertyGroup):
         name="Tip Width",
         description="Full ribbon width at the tip (kept above zero so faces stay quads)",
         default=0.002, min=0.0, soft_max=0.1, unit='LENGTH', precision=4,
+    )
+    width_mode: EnumProperty(
+        name="Width Source",
+        items=[
+            ('MANUAL', "Manual", "Type the widths directly"),
+            ('SAMPLE', "Sample", "Take the widest width from an existing edge you click on"),
+        ],
+        default='MANUAL',
+    )
+    sampled_width: FloatProperty(
+        name="Sampled Edge Length",
+        description="Length of the edge you sampled (world units)",
+        default=0.02, min=0.0, soft_max=0.2, unit='LENGTH', precision=4,
+    )
+    sample_multiplier: FloatProperty(
+        name="Width Multiplier",
+        description="Widest width = sampled edge length x this factor",
+        default=1.0, min=0.01, soft_max=4.0,
+    )
+    root_ratio: FloatProperty(
+        name="Root Ratio",
+        description="Root width as a fraction of the widest width (Sample mode)",
+        default=0.5, min=0.0, max=2.0, subtype='FACTOR',
+    )
+    tip_ratio: FloatProperty(
+        name="Tip Ratio",
+        description="Tip width as a fraction of the widest width (Sample mode)",
+        default=0.1, min=0.0, max=2.0, subtype='FACTOR',
     )
     mid_position: FloatProperty(
         name="Mid Position",
@@ -255,13 +284,41 @@ def ribbon_sides(centers, normals):
     return sides
 
 
+def effective_widths(s):
+    """(root, mid, tip) full widths according to the Width Source option."""
+    if s.width_mode == 'SAMPLE':
+        mid = s.sampled_width * s.sample_multiplier
+        return mid * s.root_ratio, mid, mid * s.tip_ratio
+    return s.root_width, s.mid_width, s.tip_width
+
+
 def strand_widths(s, count, rng):
-    mid = s.mid_width * (1.0 + (rng.random() * 2.0 - 1.0) * s.mid_random)
+    root, mid, tip = effective_widths(s)
+    mid = mid * (1.0 + (rng.random() * 2.0 - 1.0) * s.mid_random)
     mid = max(mid, 0.0)
     return [
-        width_profile(i / (count - 1), s.root_width, mid, s.tip_width, s.mid_position)
+        width_profile(i / (count - 1), root, mid, tip, s.mid_position)
         for i in range(count)
     ]
+
+
+def nearest_edge_length(obj, local_loc, poly_index):
+    """World-space length of the edge of polygon `poly_index` closest to `local_loc`."""
+    me = obj.data
+    poly = me.polygons[poly_index]
+    mw = obj.matrix_world
+    best = None
+    for ek in poly.edge_keys:
+        a = me.vertices[ek[0]].co
+        b = me.vertices[ek[1]].co
+        ab = b - a
+        denom = ab.length_squared
+        t = 0.0 if denom < 1e-18 else max(0.0, min(1.0, (local_loc - a).dot(ab) / denom))
+        d = (local_loc - (a + ab * t)).length
+        if best is None or d < best[0]:
+            best = (d, a, b)
+    _d, a, b = best
+    return ((mw @ a) - (mw @ b)).length
 
 
 def grid_from_ribbon(centers, sides, widths, cols):
@@ -798,6 +855,80 @@ class HAIR_OT_draw_strands(Operator):
         self.area.header_text_set(None)
 
 
+class HAIR_OT_sample_width(Operator):
+    bl_idname = "hair.sample_width"
+    bl_label = "Sample Width from Edge"
+    bl_description = (
+        "Click on the hairnet: the edge nearest to the click becomes the widest width of new strands. "
+        "Alt/Middle mouse/Wheel navigate. Esc or right click cancels"
+    )
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.area is not None and context.area.type == 'VIEW_3D'
+
+    def invoke(self, context, event):
+        s = context.scene.hair_tool
+        if s.hairnet is None:
+            self.report({'ERROR'}, "Set a hairnet first")
+            return {'CANCELLED'}
+        if context.mode != 'OBJECT':
+            self.report({'ERROR'}, "Switch to Object Mode to sample")
+            return {'CANCELLED'}
+        self.area = context.area
+        self.area.header_text_set("Sample width: click a hairnet edge | Alt/MMB/Wheel = navigate | RMB/Esc = cancel")
+        context.window_manager.modal_handler_add(self)
+        return {'RUNNING_MODAL'}
+
+    def _window_region(self, event):
+        for r in self.area.regions:
+            if r.type == 'WINDOW':
+                if r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height:
+                    return r
+        return None
+
+    def _pick(self, context, event, region):
+        s = context.scene.hair_tool
+        net = s.hairnet
+        rv3d = self.area.spaces.active.region_3d
+        coord = (event.mouse_x - region.x, event.mouse_y - region.y)
+        origin = view3d_utils.region_2d_to_origin_3d(region, rv3d, coord)
+        direction = view3d_utils.region_2d_to_vector_3d(region, rv3d, coord)
+        inv = net.matrix_world.inverted()
+        ok, loc, _nrm, idx = net.ray_cast(inv @ origin, (inv.to_3x3() @ direction).normalized(),
+                                          depsgraph=context.view_layer.depsgraph)
+        if not ok:
+            return None
+        return nearest_edge_length(net, loc, idx)
+
+    def modal(self, context, event):
+        if (event.alt or event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
+                                        'TRACKPADPAN', 'TRACKPADZOOM', 'MOUSEROTATE'}
+                or event.type.startswith('NUMPAD') or event.type.startswith('NDOF')):
+            return {'PASS_THROUGH'}
+        if (event.type == 'ESC' or event.type == 'RIGHTMOUSE') and event.value == 'PRESS':
+            self.area.header_text_set(None)
+            return {'CANCELLED'}
+        if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            region = self._window_region(event)
+            if region is None:
+                return {'PASS_THROUGH'}
+            length = self._pick(context, event, region)
+            if length is None:
+                return {'RUNNING_MODAL'}   # missed the hairnet, keep waiting
+            s = context.scene.hair_tool
+            s.sampled_width = length
+            s.width_mode = 'SAMPLE'
+            self.area.header_text_set(None)
+            self.report({'INFO'}, f"Sampled edge length: {length * 1000:.2f} mm")
+            return {'FINISHED'}
+        return {'PASS_THROUGH'}
+
+    def cancel(self, context):
+        self.area.header_text_set(None)
+
+
 class HAIR_OT_rebuild(Operator):
     bl_idname = "hair.rebuild_strands"
     bl_label = "Apply Rows & Width"
@@ -964,10 +1095,23 @@ class HAIR_PT_ribbon(_SubPanel, Panel):
         col = layout.column(align=True)
         col.prop(s, "point_count")
         col.prop(s, "width_segments")
-        col = layout.column(align=True)
-        col.prop(s, "root_width")
-        col.prop(s, "mid_width")
-        col.prop(s, "tip_width")
+        layout.prop(s, "width_mode", expand=True)
+        if s.width_mode == 'SAMPLE':
+            row = layout.row(align=True)
+            row.prop(s, "sampled_width", text="Edge")
+            row.operator("hair.sample_width", text="", icon='EYEDROPPER')
+            layout.prop(s, "sample_multiplier")
+            col = layout.column(align=True)
+            col.prop(s, "root_ratio")
+            col.prop(s, "tip_ratio")
+            root, mid, tip = effective_widths(s)
+            layout.label(text=f"Widths: {root * 1000:.1f} / {mid * 1000:.1f} / {tip * 1000:.1f} mm")
+        else:
+            col = layout.column(align=True)
+            col.prop(s, "root_width")
+            col.prop(s, "mid_width")
+            col.prop(s, "tip_width")
+            layout.operator("hair.sample_width", icon='EYEDROPPER')
         layout.prop(s, "mid_position")
         layout.prop(s, "mid_random")
         layout.prop(s, "seed")
@@ -1008,6 +1152,7 @@ classes = (
     HAIR_OT_edit_hairnet,
     HAIR_OT_set_hairnet,
     HAIR_OT_draw_strands,
+    HAIR_OT_sample_width,
     HAIR_OT_rebuild,
     HAIR_OT_clear,
     HAIR_OT_add_thickness,
