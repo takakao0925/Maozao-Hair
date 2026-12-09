@@ -37,7 +37,7 @@ def _thickness_mod_update(self, context):
 
 def sync_manual_from_sample(s):
     """Make the manual Max Width follow the sampled edge (numeric baseline)."""
-    s.mid_width = s.sampled_width * s.sample_multiplier
+    s.mid_width = s.sampled_width
 
 
 def _sample_update(self, context):
@@ -128,12 +128,6 @@ class HairToolSettings(PropertyGroup):
         name="Sampled Edge Length",
         description="Length of the edge you sampled (world units)",
         default=0.02, min=0.0, soft_max=0.2, unit='LENGTH', precision=4,
-        update=_sample_update,
-    )
-    sample_multiplier: FloatProperty(
-        name="Width Multiplier",
-        description="Widest width = sampled edge length x this factor",
-        default=1.0, min=0.01, soft_max=4.0,
         update=_sample_update,
     )
     mid_random: FloatProperty(
@@ -334,7 +328,7 @@ def ribbon_sides(centers, normals):
 def max_width(s):
     """Full width at curve value 1, according to the Width Source option."""
     if s.width_mode == 'SAMPLE' and s.sample_done:
-        return s.sampled_width * s.sample_multiplier
+        return s.sampled_width
     return s.mid_width
 
 
@@ -1191,7 +1185,6 @@ class HAIR_PT_ribbon(_SubPanel, Panel):
                 row.prop(s, "sampled_width", text="Edge", slider=True)
                 row.operator("hair.sample_width", text="", icon='EYEDROPPER')
                 row.operator("hair.clear_width_sample", text="", icon='X')
-                box.prop(s, "sample_multiplier", slider=True)
         else:
             box.prop(s, "mid_width", slider=True)
             box.operator("hair.sample_width", text="Sample from Edge", icon='EYEDROPPER')
