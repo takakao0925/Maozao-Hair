@@ -547,6 +547,38 @@ def ribbon_count(context):
     return _COUNT_CACHE["count"]
 
 
+_STRAY_CACHE = {"key": None, "value": 0}
+
+
+def stray_ribbon_count(context):
+    """Ribbons whose vertices are far from the hairnet (e.g. the hairnet was scaled or moved
+    after they were drawn). Cached by vertex count + hairnet transform."""
+    s = context.scene.hair_tool
+    net = s.hairnet
+    obj = get_strands_object(context, create=False)
+    if net is None or net.type != 'MESH' or obj is None or len(obj.data.vertices) == 0:
+        return 0
+    me = obj.data
+    key = (obj.name, len(me.vertices), net.name, tuple(round(v, 5) for row in net.matrix_world for v in row))
+    if _STRAY_CACHE["key"] == key:
+        return _STRAY_CACHE["value"]
+    mw = obj.matrix_world
+    nmw = net.matrix_world
+    corners = [nmw @ Vector(c) for c in net.bound_box]
+    lo = Vector((min(c[i] for c in corners) for i in range(3)))
+    hi = Vector((max(c[i] for c in corners) for i in range(3)))
+    margin = (hi - lo).length * 0.25
+    a_sid = me.attributes.get(ATTR_STRAND)
+    stray = set()
+    if a_sid is not None:
+        for i, v in enumerate(me.vertices):
+            p = mw @ v.co
+            if any(p[k] < lo[k] - margin or p[k] > hi[k] + margin for k in range(3)):
+                stray.add(a_sid.data[i].value)
+    _STRAY_CACHE["key"], _STRAY_CACHE["value"] = key, len(stray)
+    return len(stray)
+
+
 def ensure_strands_visible(context, obj):
     """Make sure the ribbon object can actually be seen (not hidden / not in a dead collection)."""
     if obj.name not in context.view_layer.objects:
@@ -1857,6 +1889,13 @@ class HAIR_PT_draw(_SubPanel, Panel):
         layout.separator()
         count = ribbon_count(context)
         layout.label(text=f"Ribbons in scene: {count}", icon='MESH_GRID')
+        stray = stray_ribbon_count(context)
+        if stray:
+            box = layout.box()
+            box.alert = True
+            box.label(text=f"{stray} ribbons are far from the hairnet", icon='ERROR')
+            box.label(text="(hairnet moved/scaled after drawing?)")
+            box.label(text="Clear All Ribbons, or Snap All in Step 4")
         layout.prop(s, "only_selected")
         layout.operator("hair.rebuild_strands", icon='FILE_REFRESH')
         layout.operator("hair.clear_strands", text="Clear All Ribbons", icon='TRASH')
