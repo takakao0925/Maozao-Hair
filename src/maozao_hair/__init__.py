@@ -437,6 +437,21 @@ STROKE_COLOR = (0.1, 0.85, 1.0, 1.0)         # cyan
 EDGE_HOVER_COLOR = (1.0, 0.9, 0.2, 1.0)      # yellow preview
 
 
+def viewport_region_at(area, event):
+    """The 3D viewport region under the mouse, or None when the mouse is over the sidebar,
+    toolbar or a header. (With Region Overlap the viewport region also lies under the sidebar,
+    so a plain rectangle test would swallow clicks meant for the UI.)"""
+    mx, my = event.mouse_x, event.mouse_y
+    for r in area.regions:
+        if r.type != 'WINDOW' and r.width > 1 and r.height > 1:
+            if r.x <= mx < r.x + r.width and r.y <= my < r.y + r.height:
+                return None
+    for r in area.regions:
+        if r.type == 'WINDOW' and r.x <= mx < r.x + r.width and r.y <= my < r.y + r.height:
+            return r
+    return None
+
+
 def _new_tool_token():
     _TOOL["token"] += 1
     return _TOOL["token"]
@@ -1137,11 +1152,7 @@ class HAIR_OT_draw_strands(Operator):
         return {'FINISHED'} if self.drawn else {'CANCELLED'}
 
     def _window_region(self, event):
-        for r in self.area.regions:
-            if r.type == 'WINDOW':
-                if r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height:
-                    return r
-        return None
+        return viewport_region_at(self.area, event)
 
     def _sample(self, context, event, region):
         s = context.scene.hair_tool
@@ -1271,11 +1282,7 @@ class HAIR_OT_sample_width(Operator):
         return {'RUNNING_MODAL'}
 
     def _window_region(self, event):
-        for r in self.area.regions:
-            if r.type == 'WINDOW':
-                if r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height:
-                    return r
-        return None
+        return viewport_region_at(self.area, event)
 
     def _pick(self, context, event, region):
         s = context.scene.hair_tool
@@ -1494,11 +1501,7 @@ class HAIR_OT_adjust(Operator):
         self.area.tag_redraw()
 
     def _window_region(self, event):
-        for r in self.area.regions:
-            if r.type == 'WINDOW':
-                if r.x <= event.mouse_x < r.x + r.width and r.y <= event.mouse_y < r.y + r.height:
-                    return r
-        return None
+        return viewport_region_at(self.area, event)
 
     def _candidates(self, context):
         """[(world anchor, [vertex indices])]: one per row (Center) or per edge vertex (Width)."""
