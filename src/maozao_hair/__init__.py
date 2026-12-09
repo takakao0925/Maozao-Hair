@@ -103,8 +103,8 @@ class HairToolSettings(PropertyGroup):
     )
     width_segments: IntProperty(
         name="Width Segments",
-        description="Quads across the ribbon width (2 or more lets the thickness profile curve)",
-        default=2, min=1, max=16,
+        description="Quads across the ribbon width. 4 or more lets the thickness shape (round, trapezoid...) show up",
+        default=4, min=1, max=16,
     )
     mid_width: FloatProperty(
         name="Max Width",
@@ -131,9 +131,9 @@ class HairToolSettings(PropertyGroup):
         update=_sample_update,
     )
     mid_random: FloatProperty(
-        name="Width Variation",
-        description="Random width variation per strand",
-        default=0.25, min=0.0, max=1.0, subtype='FACTOR',
+        name="Variation",
+        description="Random width variation from strand to strand (0% = all the same width)",
+        default=25.0, min=0.0, max=100.0, subtype='PERCENTAGE', precision=0,
     )
     seed: IntProperty(name="Seed", default=1, min=0)
 
@@ -142,10 +142,15 @@ class HairToolSettings(PropertyGroup):
         description="Lift ribbons off the hairnet along its normal",
         default=0.002, soft_min=-0.05, soft_max=0.05, unit='LENGTH', precision=4,
     )
-    smooth_iter: IntProperty(
-        name="Smoothing",
-        description="Smoothing passes applied to the drawn centerline",
-        default=3, min=0, max=20,
+    use_smooth: BoolProperty(
+        name="Smooth",
+        description="Smooth the drawn centerline",
+        default=True,
+    )
+    smooth_amount: FloatProperty(
+        name="Smoothness",
+        description="How strongly the drawn centerline is smoothed (100% = very smooth, ends stay in place)",
+        default=40.0, min=0.0, max=100.0, subtype='PERCENTAGE', precision=0,
     )
     min_step: IntProperty(
         name="Sample Spacing (px)",
@@ -171,20 +176,27 @@ class HairToolSettings(PropertyGroup):
     )
     edge_thickness: FloatProperty(
         name="Edge Thickness",
-        description="Thickness at the ribbon edges as a fraction of the maximum (0 = razor thin)",
-        default=0.05, min=0.0, max=1.0, subtype='FACTOR',
+        description="Thickness at the ribbon edges as a percentage of the maximum (0% = razor thin)",
+        default=5.0, min=0.0, max=100.0, subtype='PERCENTAGE', precision=0,
         update=_thickness_mod_update,
     )
-    profile_power: FloatProperty(
-        name="Profile Shape",
-        description="Cross-section shape. 1 = pointed (diamond), 2 = rounded, higher = flat top with thin edges",
-        default=2.0, min=0.5, max=8.0,
+    thickness_shape: EnumProperty(
+        name="Shape",
+        description="Cross-section of the hair across its width",
+        items=[
+            ('DIAMOND', "Diamond", "Flat diamond: thickest in the middle, pointed edges"),
+            ('ROUND', "Round", "Rounded, lens-like cross-section"),
+            ('TRAPEZOID', "Trapezoid", "Flat top, sloped sides"),
+            ('TRIANGLE', "Triangle", "Flat on the hairnet side, ridge on the outside"),
+            ('INV_TRIANGLE', "Inverted Triangle", "Flat on the outside, ridge towards the hairnet"),
+        ],
+        default='DIAMOND',
         update=_thickness_weights_update,
     )
     tip_thin: FloatProperty(
         name="Thinner at Tip",
-        description="Make the thickness fade towards the tip of each strand",
-        default=0.5, min=0.0, max=1.0, subtype='FACTOR',
+        description="How much the thickness fades towards the tip of each strand",
+        default=50.0, min=0.0, max=100.0, subtype='PERCENTAGE', precision=0,
         update=_thickness_weights_update,
     )
 
@@ -333,7 +345,7 @@ def max_width(s):
 
 
 def strand_widths(s, count, rng):
-    scale = max_width(s) * (1.0 + (rng.random() * 2.0 - 1.0) * s.mid_random)
+    scale = max_width(s) * (1.0 + (rng.random() * 2.0 - 1.0) * s.mid_random / 100.0)
     scale = max(scale, 0.0)
     f = width_curve_function()
     # kept above zero so every face stays a quad
@@ -449,7 +461,8 @@ def create_strand(context, world_points, world_normals, rng=None):
     pts = [inv @ p for p in world_points]
     nrm = [(n_mat @ n).normalized() for n in world_normals]
 
-    pts = smooth_polyline(pts, s.smooth_iter)
+    iters = round(s.smooth_amount / 100.0 * 40) if s.use_smooth else 0
+    pts = smooth_polyline(pts, iters)
     centers, normals = resample_multi(pts, s.point_count, nrm)
     normals = [n.normalized() if n.length > 1e-9 else Vector((0, 0, 1)) for n in normals]
     sides = ribbon_sides(centers, normals)
@@ -550,6 +563,17 @@ def rebuild_strands(context, only_selected):
 # Thickness (vertex-group driven Solidify)
 # ----------------------------------------------------------------------------
 
+# shape name -> (weight at |u| (0 = center, 1 = edge), solidify offset)
+# offset 0 = symmetric, +1 = grows along the normal (away from the head), -1 = towards the head
+THICKNESS_SHAPES = {
+    'DIAMOND': (lambda u: 1.0 - u, 0.0),
+    'ROUND': (lambda u: math.sqrt(max(0.0, 1.0 - u * u)), 0.0),
+    'TRAPEZOID': (lambda u: min(1.0, (1.0 - u) / 0.5), 0.0),
+    'TRIANGLE': (lambda u: 1.0 - u, 1.0),
+    'INV_TRIANGLE': (lambda u: 1.0 - u, -1.0),
+}
+
+
 def update_thickness_weights(obj, s):
     """Weight 1 at the ribbon center, falling towards the edges by the profile shape."""
     me = obj.data
@@ -558,12 +582,13 @@ def update_thickness_weights(obj, s):
     if a_u is None or a_t is None:
         return False
     vg = obj.vertex_groups.get(VGROUP_NAME) or obj.vertex_groups.new(name=VGROUP_NAME)
-    p = s.profile_power
+    shape = THICKNESS_SHAPES.get(s.thickness_shape, THICKNESS_SHAPES['DIAMOND'])[0]
+    tip_thin = s.tip_thin / 100.0
     for i in range(len(me.vertices)):
         u = abs(a_u.data[i].value)
         t = a_t.data[i].value
-        w = max(0.0, 1.0 - u ** p)
-        w *= 1.0 - s.tip_thin * smoothstep(t) ** 2
+        w = max(0.0, min(1.0, shape(u)))
+        w *= 1.0 - tip_thin * smoothstep(t) ** 2
         vg.add([i], w, 'REPLACE')
     return True
 
@@ -583,12 +608,12 @@ def apply_thickness(context, create, weights):
         if not update_thickness_weights(obj, s):
             return None
     mod.solidify_mode = 'EXTRUDE'
-    mod.offset = 0.0
+    mod.offset = THICKNESS_SHAPES.get(s.thickness_shape, THICKNESS_SHAPES['DIAMOND'])[1]
     mod.use_rim = True
     mod.use_even_offset = True
     mod.thickness = s.thickness
     mod.vertex_group = VGROUP_NAME
-    mod.thickness_vertex_group = s.edge_thickness
+    mod.thickness_vertex_group = s.edge_thickness / 100.0
     return mod
 
 
@@ -1113,7 +1138,7 @@ class HAIR_PT_main(Panel):
     bl_category = "Maozao Hair"
 
     def draw(self, context):
-        self.layout.label(text="Hairnet > Ribbon > Thickness")
+        self.layout.label(text="Hairnet > Width > Draw > Thickness")
 
 
 class _SubPanel:
@@ -1124,7 +1149,7 @@ class _SubPanel:
 
 
 class HAIR_PT_hairnet(_SubPanel, Panel):
-    bl_label = "Hairnet"
+    bl_label = "Step 1: Hairnet"
     bl_idname = "HAIR_PT_hairnet"
     bl_order = 0
 
@@ -1158,74 +1183,88 @@ class HAIR_PT_hairnet(_SubPanel, Panel):
         layout.operator("hair.regenerate_hairnet", icon='FILE_REFRESH')
 
 
-class HAIR_PT_ribbon(_SubPanel, Panel):
-    bl_label = "Step 1: Ribbon"
-    bl_idname = "HAIR_PT_ribbon"
+class HAIR_PT_width(_SubPanel, Panel):
+    bl_label = "Step 2: Width"
+    bl_idname = "HAIR_PT_width"
     bl_order = 1
 
     def draw(self, context):
         layout = self.layout
         s = context.scene.hair_tool
 
-        # --- width (above the draw button) ---
-        box = layout.box()
-        box.label(text="Hair Width", icon='ARROW_LEFTRIGHT')
-        box.prop(s, "width_mode", expand=True)
+        layout.prop(s, "width_mode", expand=True)
         if s.width_mode == 'SAMPLE':
             if not s.sample_done:
                 # hint disappears once an edge has actually been selected
-                hint = box.box()
+                hint = layout.box()
                 hint.alert = True
                 hint.label(text="Select an edge on the hairnet", icon='INFO')
                 row = hint.row(align=True)
                 row.operator("hair.sample_width", text="Select Edge", icon='EYEDROPPER')
                 row.operator("hair.clear_width_sample", text="", icon='X')
             else:
-                row = box.row(align=True)
+                row = layout.row(align=True)
                 row.prop(s, "sampled_width", text="Edge", slider=True)
                 row.operator("hair.sample_width", text="", icon='EYEDROPPER')
                 row.operator("hair.clear_width_sample", text="", icon='X')
         else:
-            box.prop(s, "mid_width", slider=True)
-            box.operator("hair.sample_width", text="Sample from Edge", icon='EYEDROPPER')
-        box.prop(s, "mid_random", slider=True)
+            layout.prop(s, "mid_width", slider=True)
+            layout.operator("hair.sample_width", text="Sample from Edge", icon='EYEDROPPER')
+        row = layout.row(align=True)
+        row.prop(s, "mid_random", slider=True)
+        row.prop(s, "seed")
 
         # width curve: left = root, right = tip, height = fraction of Max Width
-        box.separator()
-        box.label(text="Width along strand  (left = root, right = tip)")
+        layout.separator()
+        layout.label(text="Width along strand  (left = root, right = tip)")
         node = get_width_node()
         if node is not None:
-            box.template_curve_mapping(node, "mapping", type='NONE', levels=False, brush=False,
-                                       use_negative_slope=False, show_tone=False, show_presets=False)
+            layout.template_curve_mapping(node, "mapping", type='NONE', levels=False, brush=False,
+                                          use_negative_slope=False, show_tone=False, show_presets=False)
             f = width_curve_function()
             w = max_width(s)
-            box.label(text=f"Root {w * f(0.0) * 1000:.1f} mm   |   Tip {w * f(1.0) * 1000:.1f} mm   |   Max {w * 1000:.1f} mm")
-            box.operator("hair.reset_width_curve", icon='LOOP_BACK')
+            layout.label(text=f"Root {w * f(0.0) * 1000:.1f} mm   |   Tip {w * f(1.0) * 1000:.1f} mm   |   Max {w * 1000:.1f} mm")
+            layout.operator("hair.reset_width_curve", icon='LOOP_BACK')
         else:
-            box.operator("hair.create_width_curve", icon='ADD')
+            layout.operator("hair.create_width_curve", icon='ADD')
 
-        # --- draw ---
+
+class HAIR_PT_draw(_SubPanel, Panel):
+    bl_label = "Step 3: Draw Centerline"
+    bl_idname = "HAIR_PT_draw"
+    bl_order = 2
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.hair_tool
+
         layout.operator("hair.draw_strands", icon='BRUSH_DATA')
-        layout.prop(s, "mirror_x")
+
+        row = layout.row()
+        row.prop(s, "mirror_x")
+        row.prop(s, "use_smooth")
+        if s.use_smooth:
+            layout.prop(s, "smooth_amount", slider=True)
+
         col = layout.column(align=True)
         col.prop(s, "surface_offset", slider=True)
-        col.prop(s, "smooth_iter", slider=True)
         col.prop(s, "min_step", slider=True)
 
         layout.separator()
         col = layout.column(align=True)
         col.prop(s, "point_count", slider=True)
         col.prop(s, "width_segments", slider=True)
-        layout.prop(s, "seed")
+
+        layout.separator()
         layout.prop(s, "only_selected")
         layout.operator("hair.rebuild_strands", icon='FILE_REFRESH')
         layout.operator("hair.clear_strands", icon='TRASH')
 
 
 class HAIR_PT_thickness(_SubPanel, Panel):
-    bl_label = "Step 2: Thickness"
+    bl_label = "Step 4: Thickness"
     bl_idname = "HAIR_PT_thickness"
-    bl_order = 2
+    bl_order = 3
 
     def draw(self, context):
         layout = self.layout
@@ -1236,11 +1275,13 @@ class HAIR_PT_thickness(_SubPanel, Panel):
         layout.operator("hair.add_thickness",
                         text="Update Thickness" if has_mod else "Add Thickness",
                         icon='MOD_SOLIDIFY')
+        layout.prop(s, "thickness_shape")
         col = layout.column(align=True)
         col.prop(s, "thickness", slider=True)
         col.prop(s, "edge_thickness", slider=True)
-        col.prop(s, "profile_power", slider=True)
         col.prop(s, "tip_thin", slider=True)
+        if s.width_segments < 4 and s.thickness_shape in {'ROUND', 'TRAPEZOID'}:
+            layout.label(text="Round / Trapezoid need Width Segments 4+", icon='INFO')
         row = layout.row(align=True)
         row.operator("hair.bake_thickness", icon='CHECKMARK')
         row.operator("hair.remove_thickness", text="Remove", icon='X')
@@ -1265,7 +1306,8 @@ classes = (
     HAIR_OT_bake_thickness,
     HAIR_PT_main,
     HAIR_PT_hairnet,
-    HAIR_PT_ribbon,
+    HAIR_PT_width,
+    HAIR_PT_draw,
     HAIR_PT_thickness,
 )
 
