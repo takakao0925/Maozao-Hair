@@ -196,6 +196,13 @@ class HairToolSettings(PropertyGroup):
         default=40.0, min=0.0, max=100.0, subtype='PERCENTAGE', precision=0,
         update=_smooth_update,
     )
+    smooth_adjusted: BoolProperty(
+        name="Smooth Adjusted Too",
+        description=("Also smooth strands you edited by hand (Step 4). Smoothing starts from the shape "
+                     "you left them in, so Smoothness 0% gives that shape back"),
+        default=True,
+        update=_smooth_update,
+    )
     min_step: IntProperty(
         name="Stroke Spacing (px)",
         description=("How many pixels the mouse must move before a new point is recorded while drawing. "
@@ -735,10 +742,37 @@ def read_raw():
     return out
 
 
+ADJ_BASE_NAME = "Hair_AdjustedBase"
+
+
 def clear_raw():
-    me = get_raw_mesh(create=False)
-    if me is not None:
-        me.clear_geometry()
+    for name in (RAW_NAME, ADJ_BASE_NAME):
+        me = bpy.data.meshes.get(name)
+        if me is not None:
+            me.clear_geometry()
+
+
+def read_adjusted_base():
+    me = bpy.data.meshes.get(ADJ_BASE_NAME)
+    return _collect_grids(me) if me is not None and len(me.vertices) else {}
+
+
+def store_adjusted_base(new_grids):
+    """Remember the hand-edited shape of these strands; Smooth starts from it."""
+    me = bpy.data.meshes.get(ADJ_BASE_NAME)
+    if me is None:
+        me = bpy.data.meshes.new(ADJ_BASE_NAME)
+        me.use_fake_user = True
+    grids = read_adjusted_base()
+    grids.update(new_grids)
+    _write_grids(me, grids)
+
+
+def adjusted_strand_count(context):
+    obj = get_strands_object(context, create=False)
+    if obj is None or len(obj.data.vertices) == 0:
+        return 0
+    return len(set(read_adjusted_base()) & set(_collect_grids(obj.data)))
 
 
 def _write_grids(me, grids):
@@ -767,12 +801,33 @@ def apply_smoothing_live(context):
     me = obj.data
     grids = _collect_grids(me)
     raw = read_raw()
-    if not grids or not raw:
+    base = read_adjusted_base() if s.smooth_adjusted else {}
+    if not grids or (not raw and not base):
         return 0
     iters = smooth_iterations(s)
     out, count = {}, 0
     for sid, grid in grids.items():
         stroke = raw.get(sid)
+        if stroke is None and sid in base and len(base[sid]) == len(grid)                 and len(base[sid][0]) == len(grid[0]):
+            # hand-edited strand: smooth each column of its saved shape, then lock back on the hairnet
+            g0 = base[sid]
+            cols = len(g0[0])
+            sm = [smooth_polyline([row[c] for row in g0], iters) for c in range(cols)]
+            net = s.hairnet
+            mw = obj.matrix_world
+            inv = mw.inverted()
+            rows_out = []
+            for r in range(len(g0)):
+                row = []
+                for c in range(cols):
+                    p = sm[c][r]
+                    if iters and net is not None:
+                        p = inv @ snap_to_hairnet(net, mw @ p, s.surface_offset)
+                    row.append(p)
+                rows_out.append(row)
+            out[sid] = rows_out
+            count += 1
+            continue
         if stroke is None:
             out[sid] = grid                 # older strand without a stored stroke: leave as is
             continue
@@ -1594,7 +1649,9 @@ class HAIR_OT_adjust(Operator):
             if event.value == 'RELEASE' and self.grab is not None:
                 obj = get_strands_object(context, create=False)
                 a_sid = obj.data.attributes[ATTR_STRAND].data
-                drop_raw({a_sid[i].value for i in self.grab["idxs"]})
+                edited = {a_sid[i].value for i in self.grab["idxs"]}
+                drop_raw(edited)
+                store_adjusted_base({k: v for k, v in _collect_grids(obj.data).items() if k in edited})
                 self.grab = None
                 _ADJ["active"] = []
                 bpy.ops.ed.undo_push(message="Adjust hair ribbon")
@@ -1889,6 +1946,11 @@ class HAIR_PT_draw(_SubPanel, Panel):
         row.prop(s, "use_smooth")
         if s.use_smooth:
             layout.prop(s, "smooth_amount", slider=True)
+            n_adj = adjusted_strand_count(context)
+            if n_adj:
+                layout.prop(s, "smooth_adjusted")
+                layout.label(text=f"{n_adj} hand-adjusted strands" +
+                             (" (smoothed too)" if s.smooth_adjusted else " (not smoothed)"), icon='INFO')
 
         col = layout.column(align=True)
         col.prop(s, "surface_offset", slider=True)
@@ -1927,7 +1989,7 @@ class HAIR_PT_adjust(_SubPanel, Panel):
         op = layout.operator("hair.adjust_strands", text="Adjust Vertices (one by one)", icon='ARROW_LEFTRIGHT')
         op.mode = 'WIDTH'
         layout.operator("hair.snap_all", icon='SNAP_FACE')
-        layout.label(text="Adjusted strands ignore the Smooth toggle", icon='INFO')
+        layout.label(text="Smooth (Step 3) can include adjusted strands", icon='INFO')
 
 
 class HAIR_PT_thickness(_SubPanel, Panel):
