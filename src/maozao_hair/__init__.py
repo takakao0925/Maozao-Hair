@@ -409,7 +409,12 @@ def _draw_edge_highlight():
         context = bpy.context
         s = getattr(context.scene, "hair_tool", None)
         net = s.hairnet if s else None
-        if net is None or net.type != 'MESH' or net.hide_get():
+        if net is None or net.type != 'MESH' or net.name not in context.view_layer.objects:
+            # hairnet was deleted from the scene: forget any leftover previews
+            _HOVER["edge"] = None
+            _STROKE["pts"] = []
+            return
+        if net.hide_get():
             return
         edges = []
         if _HOVER["edge"] is not None:
