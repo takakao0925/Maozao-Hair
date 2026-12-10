@@ -359,9 +359,10 @@ class HairToolSettings(PropertyGroup):
         default=True,
     )
     smooth_adjusted: BoolProperty(
-        name="Smooth Adjusted Too",
-        description=("Also smooth strands you edited by hand (Step 4). Smoothing starts from the shape "
-                     "you left them in, so Smoothness 0% gives that shape back"),
+        name="Smooth Adjusted",
+        description=("Also smooth the strands you edited by hand in Step 4 (the number on the right is how many "
+                     "there are). Smoothing starts from the shape you left them in, so Smoothness 0% gives that "
+                     "shape back. Turn off to leave hand-adjusted strands exactly as they are"),
         default=True,
         update=_smooth_update,
     )
@@ -3172,9 +3173,9 @@ class HAIR_PT_smooth(_SubPanel, Panel):
             layout.prop(s, "smooth_amount", slider=True)
             n_adj = adjusted_strand_count(context)
             if n_adj:
-                layout.prop(s, "smooth_adjusted")
-                layout.label(text=f"{n_adj} hand-adjusted strands" +
-                             (" (smoothed too)" if s.smooth_adjusted else " (not smoothed)"), icon='INFO')
+                split = layout.split(factor=0.65)
+                split.prop(s, "smooth_adjusted")
+                split.label(text=f"{n_adj} adjusted")
 
 
 class HAIR_PT_hairnet(_SubPanel, Panel):
