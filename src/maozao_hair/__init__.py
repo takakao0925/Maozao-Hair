@@ -249,10 +249,10 @@ class HairToolSettings(PropertyGroup):
     width_mode: EnumProperty(
         name="Width Source",
         items=[
-            ('MANUAL', "Manual", "Type the widths directly"),
             ('SAMPLE', "Sample", "Take the widest width from an existing edge you click on"),
+            ('MANUAL', "Manual", "Type the widths directly"),
         ],
-        default='MANUAL',
+        default='SAMPLE',
     )
     sample_done: BoolProperty(
         name="Edge Sampled",
