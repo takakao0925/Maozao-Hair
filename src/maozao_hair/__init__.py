@@ -1581,7 +1581,8 @@ class HAIR_OT_sample_width(Operator):
 # Step 4: Adjust (hand-edit ribbons while keeping them locked on the hairnet)
 # ----------------------------------------------------------------------------
 
-_ADJ = {"hover": [], "active": [], "dots": [], "handle": None, "failed": False}   # world-space points
+_ADJ = {"hover": [], "active": [], "dots": [], "sel": [], "box": None,
+        "handle": None, "box_handle": None, "failed": False}   # world-space points
 ADJ_HOVER_COLOR = (1.0, 0.9, 0.2, 1.0)    # yellow
 ADJ_ACTIVE_COLOR = (1.0, 0.45, 0.0, 1.0)  # orange
 ADJ_DOT_COLOR = (0.2, 0.9, 1.0, 1.0)      # cyan: every point you can grab
@@ -1890,18 +1891,38 @@ def _selected_strand_overlay(context):
     return outline, row
 
 
+def _draw_box_overlay():
+    box = _ADJ["box"]
+    if not box:
+        return
+    try:
+        (x0, y0), (x1, y1) = box
+        region = bpy.context.region
+        gpu.state.blend_set('ALPHA')
+        line = gpu.shader.from_builtin('POLYLINE_UNIFORM_COLOR')
+        line.uniform_float("viewportSize", (region.width, region.height))
+        line.uniform_float("lineWidth", 1.5)
+        line.uniform_float("color", (1.0, 1.0, 1.0, 0.9))
+        pts = [(x0, y0, 0), (x1, y0, 0), (x1, y1, 0), (x0, y1, 0), (x0, y0, 0)]
+        batch_for_shader(line, 'LINE_STRIP', {"pos": pts}).draw(line)
+        gpu.state.blend_set('NONE')
+    except Exception:
+        _ADJ["box"] = None
+
+
 def _draw_adjust_overlay():
     if _ADJ["failed"]:
         return
     try:
         hover, active, dots = _ADJ["hover"], _ADJ["active"], _ADJ["dots"]
+        sel_groups = _ADJ["sel"]
         sel_outline, sel_row = _selected_strand_overlay(bpy.context)
-        if not hover and not active and not dots and not sel_outline:
+        if not hover and not active and not dots and not sel_outline and not sel_groups:
             return
         ribbons = get_strands_object(bpy.context, create=False)
         if ribbons is None or len(ribbons.data.vertices) == 0:
             # ribbons were cleared / deleted: forget the grab points
-            _ADJ["hover"], _ADJ["active"], _ADJ["dots"] = [], [], []
+            _ADJ["hover"], _ADJ["active"], _ADJ["dots"], _ADJ["sel"] = [], [], [], []
             return
         region = bpy.context.region
         gpu.state.blend_set('ALPHA')
@@ -1926,6 +1947,12 @@ def _draw_adjust_overlay():
             pt.uniform_float("color", ADJ_DOT_COLOR)
             batch_for_shader(pt, 'POINTS', {"pos": [tuple(p) for p in dots]}).draw(pt)
         gpu.state.point_size_set(11.0)
+        for grp in sel_groups:                      # selected points / rows stay orange
+            if len(grp) >= 2:
+                line.uniform_float("color", ADJ_ACTIVE_COLOR)
+                batch_for_shader(line, 'LINE_STRIP', {"pos": [tuple(p) for p in grp]}).draw(line)
+            pt.uniform_float("color", ADJ_ACTIVE_COLOR)
+            batch_for_shader(pt, 'POINTS', {"pos": [tuple(p) for p in grp]}).draw(pt)
         for pts, color in ((hover, ADJ_HOVER_COLOR), (active, ADJ_ACTIVE_COLOR)):
             if not pts:
                 continue
@@ -1943,14 +1970,15 @@ def _draw_adjust_overlay():
 class HAIR_OT_adjust(Operator):
     bl_idname = "hair.adjust_strands"
     bl_label = "Adjust Ribbons"
-    bl_description = "Drag points of the drawn ribbons. They stay locked on the hairnet surface"
+    bl_description = ("Select points like in Edit Mode (click, Shift+click to add / remove, drag on empty space "
+                      "for a box, A for all) and drag them. They stay locked on the hairnet while Snap is On")
     bl_options = {'REGISTER', 'UNDO'}
 
     mode: EnumProperty(
         name="Mode",
         items=[
-            ('CENTER', "Move Centerline", "Drag a row of the centerline; its two edges follow"),
-            ('WIDTH', "Adjust Width", "Drag a single edge vertex to change the width there"),
+            ('CENTER', "Move Centerline", "Select and drag centerline rows; their two edges follow"),
+            ('WIDTH', "Adjust Width", "Select and drag single vertices"),
         ],
         default='CENTER',
     )
@@ -1973,22 +2001,26 @@ class HAIR_OT_adjust(Operator):
             return {'CANCELLED'}
         self.area = context.area
         self.token = _new_tool_token()
-        self.grab = None            # dict while dragging
+        self.selected = set()
+        self.grab = None
+        self.press = None
+        self.box_start = None
         _HOVER["edge"] = None
         _STROKE["pts"] = []
-        _ADJ["hover"], _ADJ["active"] = [], []
+        _ADJ["hover"], _ADJ["active"], _ADJ["dots"], _ADJ["sel"], _ADJ["box"] = [], [], [], [], None
         context.window_manager.modal_handler_add(self)
         self._header()
-        self._refresh_dots(context)
+        self._refresh(context)
         return {'RUNNING_MODAL'}
 
     def _header(self):
-        what = "centerline row (whole row moves)" if self.mode == 'CENTER' else "single vertex (only that point moves)"
+        what = "rows" if self.mode == 'CENTER' else "vertices"
         self.area.header_text_set(
-            f"Adjust: LMB drag a {what} (stays on hairnet) | Alt/MMB/Wheel = navigate | RMB/Esc/Enter = finish")
+            f"Adjust {what}: click / Shift+click / box-drag to select, drag to move | A = all | "
+            "Alt/MMB/Wheel = navigate | RMB/Esc/Enter = finish")
 
     def _end(self):
-        _ADJ["hover"], _ADJ["active"], _ADJ["dots"] = [], [], []
+        _ADJ["hover"], _ADJ["active"], _ADJ["dots"], _ADJ["sel"], _ADJ["box"] = [], [], [], [], None
         self.area.header_text_set(None)
         self.area.tag_redraw()
 
@@ -1996,40 +2028,52 @@ class HAIR_OT_adjust(Operator):
         return viewport_region_at(self.area, event)
 
     def _candidates(self, context):
-        """[(world anchor, [vertex indices])]: one per row (Center) or per edge vertex (Width)."""
+        """{key: (world anchor, [vertex indices])}: one per row (Center) or per vertex (Width)."""
         obj = get_strands_object(context, create=False)
         me = obj.data
         mw = obj.matrix_world
-        out = []
-        for (_sid, _row), idxs in ribbon_rows(me).items():
+        out = {}
+        for key, idxs in ribbon_rows(me).items():
             if self.mode == 'CENTER':
-                pos = sum((mw @ me.vertices[i].co for i in idxs), Vector()) / len(idxs)
-                out.append((pos, idxs))
+                out[key] = (sum((mw @ me.vertices[i].co for i in idxs), Vector()) / len(idxs), idxs)
             else:
-                for i in idxs:      # every vertex on its own, edges and center alike
-                    out.append((mw @ me.vertices[i].co, [i]))
+                for i in idxs:
+                    out[i] = (mw @ me.vertices[i].co, [i])
         return out
 
-    def _refresh_dots(self, context):
-        _ADJ["dots"] = [pos for pos, _idxs in self._candidates(context)]
+    def _refresh(self, context):
+        self.cands = self._candidates(context)
+        self.selected &= set(self.cands)
+        obj = get_strands_object(context, create=False)
+        mw, me = obj.matrix_world, obj.data
+        _ADJ["dots"] = [pos for pos, _i in self.cands.values()]
+        _ADJ["sel"] = [[mw @ me.vertices[i].co for i in self.cands[k][1]] for k in self.selected]
+        self.area.tag_redraw()
 
-    def _pick(self, context, event, region):
+    def _pick(self, event, region):
         rv3d = self.area.spaces.active.region_3d
         mouse = Vector((event.mouse_x - region.x, event.mouse_y - region.y))
         best, best_d = None, 30.0           # pick radius in pixels
-        for pos, idxs in self._candidates(context):
+        for key, (pos, _idxs) in self.cands.items():
             p2 = view3d_utils.location_3d_to_region_2d(region, rv3d, pos)
             if p2 is None:
                 continue
             d = (p2 - mouse).length
             if d < best_d:
-                best, best_d = (pos, idxs), d
+                best, best_d = key, d
         return best
 
     def _row_points(self, context, idxs):
         obj = get_strands_object(context, create=False)
         mw = obj.matrix_world
         return [mw @ obj.data.vertices[i].co for i in idxs]
+
+    def _start_grab(self, context, key):
+        obj = get_strands_object(context, create=False)
+        mw = obj.matrix_world
+        items = [self.cands[k][1] for k in self.selected]
+        orig = {i: mw @ obj.data.vertices[i].co for idxs in items for i in idxs}
+        self.grab = {"anchor": self.cands[key][0], "items": items, "orig": orig, "moved": False}
 
     def _drag(self, context, event, region):
         s = context.scene.hair_tool
@@ -2045,26 +2089,46 @@ class HAIR_OT_adjust(Operator):
                 return
             target = hit[0]
         else:
-            # free move: stay at the same depth as the grabbed point, follow the mouse in the view plane
+            # free move: stay at the depth of the grabbed point, follow the mouse in the view plane
             target = view3d_utils.region_2d_to_location_3d(region, rv3d, coord, g["anchor"])
             if target is None:
                 return
-        if self.mode == 'CENTER':
-            delta = target - g["anchor"]
-            for i in g["idxs"]:
+        delta = target - g["anchor"]
+        if delta.length > 1e-6:
+            g["moved"] = True
+        for idxs in g["items"]:
+            for i in idxs:
                 p = g["orig"][i] + delta
                 if s.snap_to_net:
                     p = snap_to_hairnet(s.hairnet, p, s.surface_offset)
                 me.vertices[i].co = inv @ p
-        else:
-            me.vertices[g["idxs"][0]].co = inv @ target
         me.update()
-        _ADJ["active"] = self._row_points(context, g["idxs"])
+        _ADJ["sel"] = [[mw @ me.vertices[i].co for i in idxs] for idxs in g["items"]]
         self.area.tag_redraw()
+
+    def _commit(self, context):
+        obj = get_strands_object(context, create=False)
+        a_sid = obj.data.attributes[ATTR_STRAND].data
+        edited = {a_sid[i].value for idxs in self.grab["items"] for i in idxs}
+        drop_raw(edited)
+        store_adjusted_base({k: v for k, v in _collect_grids(obj.data).items() if k in edited})
+        bpy.ops.ed.undo_push(message="Adjust hair ribbons")
+
+    def _box_select(self, context, region, shift):
+        rv3d = self.area.spaces.active.region_3d
+        (x0, y0), (x1, y1) = self.box_start, _ADJ["box"][1]
+        lo = (min(x0, x1), min(y0, y1))
+        hi = (max(x0, x1), max(y0, y1))
+        hit = set()
+        for key, (pos, _idxs) in self.cands.items():
+            p2 = view3d_utils.location_3d_to_region_2d(region, rv3d, pos)
+            if p2 is not None and lo[0] <= p2.x <= hi[0] and lo[1] <= p2.y <= hi[1]:
+                hit.add(key)
+        self.selected = (self.selected | hit) if shift else hit
 
     def modal(self, context, event):
         if self.token != _TOOL["token"]:
-            _ADJ["hover"], _ADJ["active"], _ADJ["dots"] = [], [], []
+            _ADJ["hover"], _ADJ["active"], _ADJ["dots"], _ADJ["sel"], _ADJ["box"] = [], [], [], [], None
             return {'CANCELLED', 'PASS_THROUGH'}
         if (event.alt or event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
                                         'TRACKPADPAN', 'TRACKPADZOOM', 'MOUSEROTATE'}
@@ -2081,34 +2145,57 @@ class HAIR_OT_adjust(Operator):
             self._end()
             return {'FINISHED'}
 
+        if event.type == 'A' and event.value == 'PRESS' and self.grab is None:
+            self.selected = set() if self.selected == set(self.cands) else set(self.cands)
+            self._refresh(context)
+            return {'RUNNING_MODAL'}
+
         if event.type == 'LEFTMOUSE':
             if event.value == 'PRESS':
                 region = self._window_region(event)
                 if region is None:
                     return {'PASS_THROUGH'}
-                found = self._pick(context, event, region)
-                if found is None:
-                    return {'RUNNING_MODAL'}
-                anchor, idxs = found
-                obj = get_strands_object(context, create=False)
-                mw = obj.matrix_world
-                self.grab = {"anchor": anchor, "idxs": idxs,
-                             "orig": {i: mw @ obj.data.vertices[i].co for i in idxs}}
+                coord = (event.mouse_x - region.x, event.mouse_y - region.y)
+                key = self._pick(event, region)
+                self.press = {"key": key, "shift": event.shift,
+                              "was_selected": key in self.selected, "start": coord}
+                if key is None:
+                    self.box_start = coord
+                    _ADJ["box"] = (coord, coord)
+                else:
+                    if event.shift:
+                        if key in self.selected:
+                            self.selected.discard(key)
+                        else:
+                            self.selected.add(key)
+                    elif key not in self.selected:
+                        self.selected = {key}
+                    if key in self.selected:
+                        self._start_grab(context, key)
                 _ADJ["hover"] = []
-                _ADJ["active"] = self._row_points(context, idxs)
-                self.area.tag_redraw()
+                self._refresh(context)
                 return {'RUNNING_MODAL'}
-            if event.value == 'RELEASE' and self.grab is not None:
-                obj = get_strands_object(context, create=False)
-                a_sid = obj.data.attributes[ATTR_STRAND].data
-                edited = {a_sid[i].value for i in self.grab["idxs"]}
-                drop_raw(edited)
-                store_adjusted_base({k: v for k, v in _collect_grids(obj.data).items() if k in edited})
-                self.grab = None
-                _ADJ["active"] = []
-                bpy.ops.ed.undo_push(message="Adjust hair ribbon")
-                self._refresh_dots(context)
-                self.area.tag_redraw()
+            if event.value == 'RELEASE' and self.press is not None:
+                region = self._window_region(event) or None
+                if self.grab is not None:
+                    if self.grab["moved"]:
+                        self._commit(context)
+                    elif not self.press["shift"] and self.press["was_selected"]:
+                        self.selected = {self.press["key"]}     # click on a selected point: keep just it
+                    self.grab = None
+                elif self.box_start is not None:
+                    if region is not None:
+                        coord = (event.mouse_x - region.x, event.mouse_y - region.y)
+                        _ADJ["box"] = (self.box_start, coord)
+                        moved = (Vector(coord) - Vector(self.box_start)).length > 4
+                        if moved:
+                            self._box_select(context, region, self.press["shift"])
+                        elif not self.press["shift"]:
+                            self.selected = set()               # click on empty space deselects
+                    self.box_start = None
+                    _ADJ["box"] = None
+                self.press = None
+                self._refresh(context)
                 return {'RUNNING_MODAL'}
 
         if event.type == 'MOUSEMOVE':
@@ -2117,9 +2204,13 @@ class HAIR_OT_adjust(Operator):
                 return {'PASS_THROUGH'}
             if self.grab is not None:
                 self._drag(context, event, region)
+            elif self.box_start is not None:
+                _ADJ["box"] = (self.box_start, (event.mouse_x - region.x, event.mouse_y - region.y))
+                self.area.tag_redraw()
             else:
-                found = self._pick(context, event, region)
-                _ADJ["hover"] = self._row_points(context, found[1]) if found else []
+                key = self._pick(event, region)
+                _ADJ["hover"] = (self._row_points(context, self.cands[key][1])
+                                 if key is not None and key not in self.selected else [])
                 self.area.tag_redraw()
             return {'RUNNING_MODAL'}
 
@@ -2998,12 +3089,17 @@ def register():
         _ADJ["failed"] = False
         _ADJ["handle"] = bpy.types.SpaceView3D.draw_handler_add(
             _draw_adjust_overlay, (), 'WINDOW', 'POST_VIEW')
+        _ADJ["box_handle"] = bpy.types.SpaceView3D.draw_handler_add(
+            _draw_box_overlay, (), 'WINDOW', 'POST_PIXEL')
 
 
 def unregister():
     if _ADJ["handle"] is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_ADJ["handle"], 'WINDOW')
         _ADJ["handle"] = None
+    if _ADJ["box_handle"] is not None:
+        bpy.types.SpaceView3D.draw_handler_remove(_ADJ["box_handle"], 'WINDOW')
+        _ADJ["box_handle"] = None
     if _DRAW["handle"] is not None:
         bpy.types.SpaceView3D.draw_handler_remove(_DRAW["handle"], 'WINDOW')
         _DRAW["handle"] = None
