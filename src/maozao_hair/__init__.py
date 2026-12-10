@@ -64,6 +64,11 @@ def _width_shape_update(self, context):
         print("Maozao Hair: width preset failed:", exc)
 
 
+def _adjust_tab_update(self, context):
+    if self.adjust_tab == 'VERTEX' and not self.adj_for_thickness:
+        self.adj_strand = -1
+
+
 def _row_width_get(self):
     try:
         obj = get_strands_object(bpy.context, create=False)
@@ -263,6 +268,7 @@ class HairToolSettings(PropertyGroup):
             ('CURVE', "Curve", "Pick a strand and shape its width along the strand with a curve"),
         ],
         default='VERTEX',
+        update=_adjust_tab_update,
     )
     adj_strand: IntProperty(name="Selected Strand", default=-1)
     adj_for_thickness: BoolProperty(default=False)
@@ -2666,6 +2672,7 @@ class HAIR_OT_add_thickness(Operator):
         if mod is None:
             self.report({'ERROR'}, "No ribbons found. Draw some centerlines first")
             return {'CANCELLED'}
+        context.scene.hair_tool.adj_strand = -1      # done adjusting: drop the strand outline
         return {'FINISHED'}
 
 
@@ -2682,6 +2689,7 @@ class HAIR_OT_remove_thickness(Operator):
     def execute(self, context):
         obj = get_strands_object(context, create=False)
         obj.modifiers.remove(obj.modifiers[MOD_NAME])
+        context.scene.hair_tool.adj_strand = -1
         return {'FINISHED'}
 
 
@@ -2704,6 +2712,7 @@ class HAIR_OT_bake_thickness(Operator):
         obj = get_strands_object(context, create=False)
         with context.temp_override(object=obj, active_object=obj, selected_objects=[obj]):
             bpy.ops.object.modifier_apply(modifier=MOD_NAME)
+        context.scene.hair_tool.adj_strand = -1
         return {'FINISHED'}
 
 
