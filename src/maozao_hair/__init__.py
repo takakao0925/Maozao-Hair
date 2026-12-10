@@ -1819,11 +1819,28 @@ def _drop_sids_from_data_mesh(name, sids):
     bm.free()
 
 
+def delete_strands(obj, sids):
+    """Remove whole ribbons (and their stored original strokes / adjusted bases)."""
+    me = obj.data
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    layer = bm.verts.layers.int.get(ATTR_STRAND)
+    if layer is not None:
+        doomed = [v for v in bm.verts if v[layer] in sids]
+        if doomed:
+            bmesh.ops.delete(bm, geom=doomed, context='VERTS')
+        bm.to_mesh(me)
+    bm.free()
+    me.update()
+    _drop_sids_from_data_mesh(RAW_NAME, sids)
+    _drop_sids_from_data_mesh(ADJ_BASE_NAME, sids)
+
+
 class HAIR_OT_clear_selected(Operator):
     bl_idname = "hair.clear_selected"
     bl_label = "Clear Selected Ribbons"
-    bl_description = ("Delete the ribbons that have selected vertices (select them in Edit Mode on "
-                      "Hair_Ribbons). Works in Object Mode too, using the last selection")
+    bl_description = ("Object Mode: click ribbons in the viewport to delete them one by one (right click / Esc "
+                      "to finish). Edit Mode on Hair_Ribbons: deletes the ribbons that have selected vertices")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -1832,40 +1849,136 @@ class HAIR_OT_clear_selected(Operator):
         if obj is None:
             return False
         if context.mode == 'OBJECT':
-            return True
+            return context.area is not None and context.area.type == 'VIEW_3D'
         return context.mode == 'EDIT_MESH' and context.edit_object == obj
 
+    # --- Edit Mode: delete the ribbons that have selected vertices ---
     def execute(self, context):
         obj = get_strands_object(context, create=False)
         me = obj.data
-        editing = context.mode == 'EDIT_MESH'
-        bm = bmesh.from_edit_mesh(me) if editing else bmesh.new()
-        if not editing:
-            bm.from_mesh(me)
+        if context.mode != 'EDIT_MESH':
+            self.report({'WARNING'}, "Use the button in the viewport to click ribbons")
+            return {'CANCELLED'}
+        bm = bmesh.from_edit_mesh(me)
         layer = bm.verts.layers.int.get(ATTR_STRAND)
-        if layer is None:
-            if not editing:
-                bm.free()
-            self.report({'WARNING'}, "No ribbons to clear")
-            return {'CANCELLED'}
-        sids = {v[layer] for v in bm.verts if v.select}
+        sids = {v[layer] for v in bm.verts if v.select} if layer is not None else set()
         if not sids:
-            if not editing:
-                bm.free()
-            self.report({'WARNING'}, "Nothing selected - select ribbon vertices first (Edit Mode)")
+            self.report({'WARNING'}, "Nothing selected - select ribbon vertices first, or use Object Mode and click ribbons")
             return {'CANCELLED'}
-        doomed = [v for v in bm.verts if v[layer] in sids]
-        bmesh.ops.delete(bm, geom=doomed, context='VERTS')
-        if editing:
-            bmesh.update_edit_mesh(me)
-        else:
-            bm.to_mesh(me)
-            bm.free()
-            me.update()
+        bmesh.ops.delete(bm, geom=[v for v in bm.verts if v[layer] in sids], context='VERTS')
+        bmesh.update_edit_mesh(me)
         _drop_sids_from_data_mesh(RAW_NAME, sids)
         _drop_sids_from_data_mesh(ADJ_BASE_NAME, sids)
         self.report({'INFO'}, f"Cleared {len(sids)} ribbon(s)")
         return {'FINISHED'}
+
+    # --- Object Mode: click ribbons to delete them ---
+    def invoke(self, context, event):
+        if context.mode == 'EDIT_MESH':
+            return self.execute(context)
+        self.area = context.area
+        self.token = _new_tool_token()
+        self.removed = 0
+        _HOVER["edge"] = None
+        _STROKE["pts"] = []
+        _ADJ["hover"], _ADJ["active"], _ADJ["dots"] = [], [], []
+        context.window_manager.modal_handler_add(self)
+        self.area.header_text_set("Clear: click a ribbon to delete it | Alt/MMB/Wheel = navigate | RMB/Esc/Enter = finish")
+        return {'RUNNING_MODAL'}
+
+    def _end(self):
+        _ADJ["hover"] = []
+        self.area.header_text_set(None)
+        self.area.tag_redraw()
+
+    def _pick(self, context, event):
+        """Strand id of the ribbon face under the mouse (nearest to the viewer), with its outline."""
+        region = viewport_region_at(self.area, event)
+        if region is None:
+            return None, []
+        rv3d = self.area.spaces.active.region_3d
+        obj = get_strands_object(context, create=False)
+        me, mw = obj.data, obj.matrix_world
+        a_sid = me.attributes.get(ATTR_STRAND)
+        if a_sid is None:
+            return None, []
+        mouse = Vector((event.mouse_x - region.x, event.mouse_y - region.y))
+        view = rv3d.view_matrix
+        proj = {}
+        for v in me.vertices:
+            w = mw @ v.co
+            p2 = view3d_utils.location_3d_to_region_2d(region, rv3d, w)
+            proj[v.index] = (p2, (view @ w).z)
+        best, best_z = None, -1e30
+        for poly in me.polygons:
+            pts = [proj[i][0] for i in poly.vertices]
+            if any(p is None for p in pts):
+                continue
+            if _point_in_poly(mouse, pts):
+                z = sum(proj[i][1] for i in poly.vertices) / len(poly.vertices)
+                if z > best_z:                      # camera looks down -Z: larger z = closer
+                    best, best_z = a_sid.data[poly.vertices[0]].value, z
+        if best is None:
+            return None, []
+        grid = _collect_grids(me).get(best)
+        outline = []
+        if grid:
+            outline = ([mw @ r[0] for r in grid] + [mw @ r[-1] for r in reversed(grid)])
+            outline.append(outline[0])
+        return best, outline
+
+    def modal(self, context, event):
+        if self.token != _TOOL["token"]:
+            _ADJ["hover"] = []
+            return {'CANCELLED', 'PASS_THROUGH'}
+        if (event.alt or event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
+                                        'TRACKPADPAN', 'TRACKPADZOOM', 'MOUSEROTATE'}
+                or event.type.startswith('NUMPAD') or event.type.startswith('NDOF')):
+            return {'PASS_THROUGH'}
+        if event.type in {'ESC', 'RET', 'NUMPAD_ENTER', 'RIGHTMOUSE'} and event.value == 'PRESS':
+            self._end()
+            return {'FINISHED'} if self.removed else {'CANCELLED'}
+        obj = get_strands_object(context, create=False)
+        if obj is None or len(obj.data.vertices) == 0:
+            self._end()
+            return {'FINISHED'} if self.removed else {'CANCELLED'}
+        if event.type == 'MOUSEMOVE':
+            if viewport_region_at(self.area, event) is None:
+                return {'PASS_THROUGH'}
+            _sid, outline = self._pick(context, event)
+            _ADJ["hover"] = outline
+            self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+        if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            if viewport_region_at(self.area, event) is None:
+                return {'PASS_THROUGH'}
+            sid, _outline = self._pick(context, event)
+            if sid is not None:
+                delete_strands(obj, {sid})
+                self.removed += 1
+                _ADJ["hover"] = []
+                bpy.ops.ed.undo_push(message="Clear hair ribbon")
+                self.report({'INFO'}, f"Ribbon deleted ({self.removed} so far)")
+                self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+        return {'PASS_THROUGH'}
+
+    def cancel(self, context):
+        self._end()
+
+
+def _point_in_poly(pt, poly):
+    inside = False
+    n = len(poly)
+    j = n - 1
+    for i in range(n):
+        pi, pj = poly[i], poly[j]
+        if (pi.y > pt.y) != (pj.y > pt.y):
+            x = (pj.x - pi.x) * (pt.y - pi.y) / (pj.y - pi.y) + pi.x
+            if pt.x < x:
+                inside = not inside
+        j = i
+    return inside
 
 
 class HAIR_OT_add_thickness(Operator):
@@ -2066,7 +2179,7 @@ class HAIR_PT_draw(_SubPanel, Panel):
 
         layout.separator()
         row = layout.row(align=True)
-        row.operator("hair.clear_selected", text="Clear Selected", icon='TRASH')
+        row.operator("hair.clear_selected", text="Clear Selected (click)", icon='TRASH')
         row.operator("hair.clear_strands", text="Clear All", icon='TRASH')
         count = ribbon_count(context)
         layout.label(text=f"Ribbons in scene: {count}", icon='MESH_GRID')
