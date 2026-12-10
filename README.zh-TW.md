@@ -5,7 +5,7 @@
 Blender 外掛：仿 VRoid 的做法，先建立一個 **Hairnet（髮網）** 決定頭髮的弧度與體積，再直接在髮網上畫出一條條髮絲（髮片），並調整寬度、形狀與厚度，最後拆成獨立的物件。
 
 - 作者：Taka
-- 版本：0.27.0
+- 版本：0.28.0
 - 需求：Blender 4.2 以上（以 Blender 5.2 開發測試）
 - 授權：見 [LICENSE](LICENSE)（可免費使用，包含商業用途；不可修改、不可販售本工具）
 
@@ -33,7 +33,7 @@ Blender 外掛：仿 VRoid 的做法，先建立一個 **Hairnet（髮網）** �
 | Step 5: Thickness | 全部髮絲的厚度、邊緣厚度、斷面形狀、髮尾變薄 |
 | Step 6: Adjust Thickness（選用） | 針對單一髮絲覆寫厚度設定 |
 | Step 7: Apply Thickness | **Apply Thickness** 讓厚度生效（Solidify 修改器 + 頂點群組），**Remove** 移除，**Bake** 烘焙成固定網格 |
-| Step 8: Object | **Create as Separate** 挑選幾條髮絲拆成獨立物件，**Create as One** 把全部變成一個物件。建立前會跳出確認視窗，因為無法復原 |
+| Step 8: Object | **Create as Group** 挑選幾條髮絲合成一個物件，**Create as One** 把全部變成一個物件，**Separate All** 每條髮絲各自一個物件。建立前會跳出確認視窗，因為無法復原 |
 
 厚度是用 Solidify 修改器加頂點群組做的，Step 5、6 只是先存設定，要到 Step 7 按 **Apply Thickness** 才會生效。
 
@@ -41,7 +41,7 @@ Blender 外掛：仿 VRoid 的做法，先建立一個 **Hairnet（髮網）** �
 
 - 按鈕變成**藍色**代表這個工具或編輯狀態正在進行中，再按一次同一顆按鈕就會結束（也可以按 Esc 或右鍵）。
 - 繪製、調整等工具是互動式的：按 Esc、Enter 或右鍵結束；Alt、中鍵、滾輪照常轉視角。
-- 用 Create as Separate / One 做出來的物件就是一般的網格，即使來自同一個髮網，也**永遠不能**再用前面任何步驟（Step 1～7）編輯；請先調整好再建立。
+- 用 Create as Group / One / Separate All 做出來的物件就是一般的網格，即使來自同一個髮網，也**永遠不能**再用前面任何步驟（Step 1～7）編輯；請先調整好再建立。
 - 髮片只有 3 個寬度點時，不同斷面形狀看起來會一樣，可用 Add Width Points 增加。
 
 ## 回報問題

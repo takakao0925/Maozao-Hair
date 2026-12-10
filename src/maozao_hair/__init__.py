@@ -1568,17 +1568,48 @@ class HAIR_OT_create_object(Operator):
         return {'FINISHED'}
 
 
+class HAIR_OT_separate_all(Operator):
+    bl_idname = "hair.separate_all"
+    bl_label = "Separate All"
+    bl_description = ("Turn EVERY strand into its own plain object (one object per strand, all kept in the "
+                      "'Hair Pieces' collection)")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = get_strands_object(context, create=False)
+        return _mode_ok(context) and obj is not None and len(obj.data.vertices) > 0
+
+    def invoke(self, context, event):
+        leave_edit_mode(context)
+        return context.window_manager.invoke_confirm(
+            self, event, title="Separate All", message=CREATE_WARNING, confirm_text="Create")
+
+    def execute(self, context):
+        leave_edit_mode(context)
+        obj = get_strands_object(context, create=False)
+        if obj is None:
+            return {'CANCELLED'}
+        sids = sorted(set(_collect_grids(obj.data)))
+        for sid in sids:
+            create_object_from_strands(context, {sid})
+        _ADJ["hover"], _ADJ["active"], _ADJ["dots"], _ADJ["sel"] = [], [], [], []
+        context.scene.hair_tool.adj_strand = -1
+        self.report({'INFO'}, f"Created {len(sids)} separate objects")
+        return {'FINISHED'}
+
+
 class HAIR_OT_create_separate_do(Operator):
     bl_idname = "hair.create_separate_do"
-    bl_label = "Create as Separate"
-    bl_description = "Turn the picked ribbons into their own plain object (asks for confirmation)"
+    bl_label = "Create as Group"
+    bl_description = "Turn the picked ribbons into one plain object (asks for confirmation)"
     bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
 
     sids: StringProperty(default="")
 
     def invoke(self, context, event):
         return context.window_manager.invoke_confirm(
-            self, event, title="Create as Separate", message=CREATE_WARNING, confirm_text="Create")
+            self, event, title="Create as Group", message=CREATE_WARNING, confirm_text="Create")
 
     def execute(self, context):
         sids = {int(i) for i in self.sids.split(",") if i.strip()}
@@ -1591,7 +1622,7 @@ class HAIR_OT_create_separate_do(Operator):
 
 class HAIR_OT_create_separate(Operator):
     bl_idname = "hair.create_separate"
-    bl_label = "Create as Separate"
+    bl_label = "Create as Group"
     bl_description = ("Click the ribbons you want (click again to deselect), then press Enter: they become their own "
                       "object and the rest stay here. In Edit Mode, the ribbons with selected vertices are used")
     bl_options = {'REGISTER', 'UNDO'}
@@ -1640,7 +1671,7 @@ class HAIR_OT_create_separate(Operator):
 
     def _header(self):
         self.area.header_text_set(
-            f"Create as separate: click ribbons ({len(self.sel)} selected) | A = all | "
+            f"Create as group: click ribbons ({len(self.sel)} selected) | A = all | "
             "Enter = create | RMB/Esc = cancel | Alt/MMB/Wheel = navigate")
 
     def _end(self):
@@ -3513,6 +3544,9 @@ class HAIR_PT_object(_SubPanel, Panel):
         col.separator()
         col.label(text=f"All {n} ribbons -> one object:" if obj is not None else "All ribbons -> one object:")
         col.operator("hair.create_object", icon='OUTLINER_OB_MESH')
+        col.separator()
+        col.label(text="Every strand -> its own object:")
+        col.operator("hair.separate_all", icon='OUTLINER_OB_MESH')
         layout.label(text="Becomes a plain mesh: Steps 1-7 cannot edit it", icon='ERROR')
         layout.label(text="Finished objects go to 'Hair Pieces'", icon='INFO')
 
@@ -3581,6 +3615,7 @@ classes = (
     HAIR_OT_toggle_hairnet,
     HAIR_OT_edit_hairnet,
     HAIR_OT_create_object,
+    HAIR_OT_separate_all,
     HAIR_OT_create_separate_do,
     HAIR_OT_create_separate,
     HAIR_OT_clean_orphans,
