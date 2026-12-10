@@ -1,3 +1,7 @@
 ﻿__pycache__/
 *.pyc
 dist/*.zip
+
+Test.blend
+Test.blend1
+archive/
