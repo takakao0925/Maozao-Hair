@@ -11,7 +11,7 @@ Blender 外掛：仿 VRoid 的做法，先建立一個 **Hairnet（髮網）** �
 
 ## 安裝
 
-1. 下載本倉庫，把 `src/maozao_hair` 資料夾壓縮成 `maozao_hair.zip`（zip 裡要直接看到 `blender_manifest.toml`）。
+1. 下載本儲存庫，把 `src/maozao_hair` 資料夾壓縮成 `maozao_hair.zip`（zip 裡要直接看到 `blender_manifest.toml`）。
 2. Blender → Edit → Preferences → Get Extensions → 右上角下拉選單 → **Install from Disk…**，選剛剛的 zip。
 3. 在 Installed 清單中確認已啟用。
 4. 在 3D 視窗按 **N**，找到分頁 **Maozao Hair**。
@@ -46,4 +46,4 @@ Blender 外掛：仿 VRoid 的做法，先建立一個 **Hairnet（髮網）** �
 
 ## 回報問題
 
-請到本倉庫的 Issues 頁面，附上 Blender 版本與重現步驟。
+請到本儲存庫的 Issues 頁面，附上 Blender 版本與重現步驟。
