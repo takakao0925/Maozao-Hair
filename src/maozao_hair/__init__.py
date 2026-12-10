@@ -2414,6 +2414,7 @@ class HAIR_OT_adjust(Operator):
         self.token = _new_tool_token()
         _set_active(context, f"adjust_{self.mode}", self.token)
         self.selected = set()
+        self.focus = None            # only this strand shows its points
         self.grab = None
         self.press = None
         self.box_start = None
@@ -2428,7 +2429,7 @@ class HAIR_OT_adjust(Operator):
     def _header(self):
         what = "rows" if self.mode == 'CENTER' else "vertices"
         self.area.header_text_set(
-            f"Adjust {what}: click / Shift+click / box-drag to select, drag to move | A = all | "
+            f"Adjust {what}: hover a strand to show its points | click / Shift+click / box-drag to select, drag to move | A = all of this strand | "
             "Alt/MMB/Wheel = navigate | RMB/Esc/Enter = finish")
 
     def _end(self):
@@ -2445,12 +2446,15 @@ class HAIR_OT_adjust(Operator):
         me = obj.data
         mw = obj.matrix_world
         out = {}
+        self.key_sid = {}
         for key, idxs in ribbon_rows(me).items():
             if self.mode == 'CENTER':
                 out[key] = (sum((mw @ me.vertices[i].co for i in idxs), Vector()) / len(idxs), idxs)
+                self.key_sid[key] = key[0]
             else:
                 for i in idxs:
                     out[i] = (mw @ me.vertices[i].co, [i])
+                    self.key_sid[i] = key[0]
         return out
 
     def _refresh(self, context):
@@ -2458,7 +2462,9 @@ class HAIR_OT_adjust(Operator):
         self.selected &= set(self.cands)
         obj = get_strands_object(context, create=False)
         mw, me = obj.matrix_world, obj.data
-        _ADJ["dots"] = [pos for pos, _i in self.cands.values()]
+        if self.focus is not None and self.focus not in set(self.key_sid.values()):
+            self.focus = None
+        _ADJ["dots"] = [pos for k, (pos, _i) in self.cands.items() if self.key_sid[k] == self.focus]
         _ADJ["sel"] = [[mw @ me.vertices[i].co for i in self.cands[k][1]] for k in self.selected]
         self.area.tag_redraw()
 
@@ -2467,6 +2473,8 @@ class HAIR_OT_adjust(Operator):
         mouse = Vector((event.mouse_x - region.x, event.mouse_y - region.y))
         best, best_d = None, 30.0           # pick radius in pixels
         for key, (pos, _idxs) in self.cands.items():
+            if self.key_sid[key] != self.focus and key not in self.selected:
+                continue                    # only the focused strand (and anything selected) can be picked
             p2 = view3d_utils.location_3d_to_region_2d(region, rv3d, pos)
             if p2 is None:
                 continue
@@ -2533,6 +2541,8 @@ class HAIR_OT_adjust(Operator):
         hi = (max(x0, x1), max(y0, y1))
         hit = set()
         for key, (pos, _idxs) in self.cands.items():
+            if self.focus is not None and self.key_sid[key] != self.focus:
+                continue                    # box select only touches the strand whose points are shown
             p2 = view3d_utils.location_3d_to_region_2d(region, rv3d, pos)
             if p2 is not None and lo[0] <= p2.x <= hi[0] and lo[1] <= p2.y <= hi[1]:
                 hit.add(key)
@@ -2558,7 +2568,8 @@ class HAIR_OT_adjust(Operator):
             return {'FINISHED'}
 
         if event.type == 'A' and event.value == 'PRESS' and self.grab is None:
-            self.selected = set() if self.selected == set(self.cands) else set(self.cands)
+            pool = {k for k in self.cands if self.focus is None or self.key_sid[k] == self.focus}
+            self.selected = (self.selected - pool) if pool <= self.selected else (self.selected | pool)
             self._refresh(context)
             return {'RUNNING_MODAL'}
 
@@ -2568,8 +2579,12 @@ class HAIR_OT_adjust(Operator):
                 if region is None:
                     return {'PASS_THROUGH'}
                 coord = (event.mouse_x - region.x, event.mouse_y - region.y)
+                sid, _o = pick_ribbon(context, self.area, event)
+                if sid is not None and sid != self.focus:
+                    self.focus = sid
+                    self._refresh(context)
                 key = self._pick(event, region)
-                self.press = {"key": key, "shift": event.shift,
+                self.press = {"key": key, "shift": event.shift, "on_ribbon": sid is not None,
                               "was_selected": key in self.selected, "start": coord}
                 if key is None:
                     self.box_start = coord
@@ -2602,7 +2617,7 @@ class HAIR_OT_adjust(Operator):
                         moved = (Vector(coord) - Vector(self.box_start)).length > 4
                         if moved:
                             self._box_select(context, region, self.press["shift"])
-                        elif not self.press["shift"]:
+                        elif not self.press["shift"] and not self.press["on_ribbon"]:
                             self.selected = set()               # click on empty space deselects
                     self.box_start = None
                     _ADJ["box"] = None
@@ -2620,6 +2635,10 @@ class HAIR_OT_adjust(Operator):
                 _ADJ["box"] = (self.box_start, (event.mouse_x - region.x, event.mouse_y - region.y))
                 self.area.tag_redraw()
             else:
+                sid, _o = pick_ribbon(context, self.area, event)
+                if sid is not None and sid != self.focus:
+                    self.focus = sid                            # moving over another strand shows its points
+                    self._refresh(context)
                 key = self._pick(event, region)
                 _ADJ["hover"] = (self._row_points(context, self.cands[key][1])
                                  if key is not None and key not in self.selected else [])
