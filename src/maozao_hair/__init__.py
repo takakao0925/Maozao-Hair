@@ -401,7 +401,7 @@ class HairToolSettings(PropertyGroup):
             ('TRIANGLE', "Triangle", "Flat on the hairnet side, ridge on the outside"),
             ('INV_TRIANGLE', "Inverted Triangle", "Flat on the outside, ridge towards the hairnet"),
         ],
-        default='DIAMOND',
+        default='TRIANGLE',
         update=_thickness_weights_update,
     )
     width_shape: EnumProperty(
