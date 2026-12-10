@@ -5,6 +5,7 @@ import random
 import bmesh
 import bpy
 from bpy.props import (
+    StringProperty,
     BoolProperty,
     EnumProperty,
     FloatProperty,
@@ -269,6 +270,11 @@ class HairToolSettings(PropertyGroup):
         ],
         default='VERTEX',
         update=_adjust_tab_update,
+    )
+    piece_name: StringProperty(
+        name="Name",
+        description="Name of the finished hair piece object (Blender adds .001, .002 ... when it already exists)",
+        default="HairPiece",
     )
     adj_strand: IntProperty(name="Selected Strand", default=-1)
     adj_for_thickness: BoolProperty(default=False)
@@ -1375,6 +1381,55 @@ class HAIR_OT_edit_hairnet(Operator):
         net.select_set(True)
         context.view_layer.objects.active = net
         bpy.ops.object.mode_set(mode='EDIT')
+        return {'FINISHED'}
+
+
+PIECES_COLLECTION = "Hair Pieces"
+
+
+class HAIR_OT_create_piece(Operator):
+    bl_idname = "hair.create_piece"
+    bl_label = "Create Object"
+    bl_description = ("Finish the ribbons drawn so far on this hairnet as their own object (kept in the "
+                      "'Hair Pieces' collection). The next strands you draw start a new, separate object")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = get_strands_object(context, create=False)
+        return context.mode == 'OBJECT' and obj is not None and len(obj.data.vertices) > 0
+
+    def execute(self, context):
+        s = context.scene.hair_tool
+        obj = get_strands_object(context, create=False)
+        net = s.hairnet
+        # the tool's working data is no longer needed for a finished piece
+        for nm in _ribbon_data_names(obj.name):
+            me = bpy.data.meshes.get(nm)
+            if me is not None:
+                bpy.data.meshes.remove(me)
+        write_overrides(obj, {})
+        if IS_RIBBONS_PROP in obj:
+            del obj[IS_RIBBONS_PROP]
+        if net is not None and RIBBON_PROP in net:
+            del net[RIBBON_PROP]
+        name = (s.piece_name or "HairPiece").strip() or "HairPiece"
+        obj.name = name
+        obj.data.name = obj.name
+        # put the piece into its own collection so it is easy to find in the Outliner
+        coll = bpy.data.collections.get(PIECES_COLLECTION)
+        if coll is None:
+            coll = bpy.data.collections.new(PIECES_COLLECTION)
+        if coll.name not in context.scene.collection.children_recursive and coll not in list(
+                context.scene.collection.children):
+            context.scene.collection.children.link(coll)
+        for c in list(obj.users_collection):
+            c.objects.unlink(obj)
+        coll.objects.link(obj)
+        s.strands = None
+        s.adj_strand = -1
+        _ADJ["hover"], _ADJ["active"], _ADJ["dots"], _ADJ["sel"] = [], [], [], []
+        self.report({'INFO'}, f"Object '{obj.name}' created - the next strands go into a new object")
         return {'FINISHED'}
 
 
@@ -3110,6 +3165,7 @@ class HAIR_PT_thickness_apply(_SubPanel, Panel):
 
     def draw(self, context):
         layout = self.layout
+        s = context.scene.hair_tool
         obj = get_strands_object(context, create=False)
         has_mod = obj is not None and obj.modifiers.get(MOD_NAME) is not None
         row = layout.row(align=True)
@@ -3117,6 +3173,11 @@ class HAIR_PT_thickness_apply(_SubPanel, Panel):
                      text="Update Thickness" if has_mod else "Apply Thickness", icon='MOD_SOLIDIFY')
         row.operator("hair.remove_thickness", text="Remove", icon='X')
         layout.operator("hair.bake_thickness", icon='CHECKMARK')
+        layout.separator()
+        box = layout.box()
+        box.label(text="Finish this hair as its own object")
+        box.prop(s, "piece_name")
+        box.operator("hair.create_piece", icon='OUTLINER_OB_MESH')
 
 
 classes = (
@@ -3125,6 +3186,7 @@ classes = (
     HAIR_OT_regenerate_hairnet,
     HAIR_OT_toggle_hairnet,
     HAIR_OT_edit_hairnet,
+    HAIR_OT_create_piece,
     HAIR_OT_clean_orphans,
     HAIR_OT_set_hairnet,
     HAIR_OT_draw_strands,
