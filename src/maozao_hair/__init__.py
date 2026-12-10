@@ -1185,8 +1185,9 @@ def update_thickness_weights(obj, s):
         shape, thick, edge, tip = cache[sid]
         u = abs(a_u.data[i].value)
         t = a_t.data[i].value
-        profile = max(0.0, min(1.0, shape(u))) * (1.0 - tip * smoothstep(t) ** 2)
-        w = thick * (edge + (1.0 - edge) * profile) / t_mod
+        profile = max(0.0, min(1.0, shape(u)))
+        fade = 1.0 - tip * smoothstep(t) ** 2        # 100% tip -> the whole cross-section closes to a point
+        w = thick * (edge + (1.0 - edge) * profile) * fade / t_mod
         vg.add([i], max(0.0, min(1.0, w)), 'REPLACE')
     mod = obj.modifiers.get(MOD_NAME)
     if mod is not None:
