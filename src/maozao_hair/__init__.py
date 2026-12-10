@@ -1795,6 +1795,70 @@ class HAIR_OT_clear(Operator):
         return {'FINISHED'}
 
 
+def _drop_sids_from_data_mesh(name, sids):
+    me = bpy.data.meshes.get(name)
+    if me is None or len(me.vertices) == 0:
+        return
+    bm = bmesh.new()
+    bm.from_mesh(me)
+    layer = bm.verts.layers.int.get(ATTR_STRAND)
+    if layer is not None:
+        doomed = [v for v in bm.verts if v[layer] in sids]
+        if doomed:
+            bmesh.ops.delete(bm, geom=doomed, context='VERTS')
+            bm.to_mesh(me)
+    bm.free()
+
+
+class HAIR_OT_clear_selected(Operator):
+    bl_idname = "hair.clear_selected"
+    bl_label = "Clear Selected Ribbons"
+    bl_description = ("Delete the ribbons that have selected vertices (select them in Edit Mode on "
+                      "Hair_Ribbons). Works in Object Mode too, using the last selection")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = get_strands_object(context, create=False)
+        if obj is None:
+            return False
+        if context.mode == 'OBJECT':
+            return True
+        return context.mode == 'EDIT_MESH' and context.edit_object == obj
+
+    def execute(self, context):
+        obj = get_strands_object(context, create=False)
+        me = obj.data
+        editing = context.mode == 'EDIT_MESH'
+        bm = bmesh.from_edit_mesh(me) if editing else bmesh.new()
+        if not editing:
+            bm.from_mesh(me)
+        layer = bm.verts.layers.int.get(ATTR_STRAND)
+        if layer is None:
+            if not editing:
+                bm.free()
+            self.report({'WARNING'}, "No ribbons to clear")
+            return {'CANCELLED'}
+        sids = {v[layer] for v in bm.verts if v.select}
+        if not sids:
+            if not editing:
+                bm.free()
+            self.report({'WARNING'}, "Nothing selected - select ribbon vertices first (Edit Mode)")
+            return {'CANCELLED'}
+        doomed = [v for v in bm.verts if v[layer] in sids]
+        bmesh.ops.delete(bm, geom=doomed, context='VERTS')
+        if editing:
+            bmesh.update_edit_mesh(me)
+        else:
+            bm.to_mesh(me)
+            bm.free()
+            me.update()
+        _drop_sids_from_data_mesh(RAW_NAME, sids)
+        _drop_sids_from_data_mesh(ADJ_BASE_NAME, sids)
+        self.report({'INFO'}, f"Cleared {len(sids)} ribbon(s)")
+        return {'FINISHED'}
+
+
 class HAIR_OT_add_thickness(Operator):
     bl_idname = "hair.add_thickness"
     bl_label = "Add / Update Thickness"
@@ -2001,7 +2065,9 @@ class HAIR_PT_draw(_SubPanel, Panel):
             box.label(text="Clear All Ribbons, or Snap All in Step 4")
         layout.prop(s, "only_selected")
         layout.operator("hair.rebuild_strands", icon='FILE_REFRESH')
-        layout.operator("hair.clear_strands", text="Clear All Ribbons", icon='TRASH')
+        row = layout.row(align=True)
+        row.operator("hair.clear_selected", text="Clear Selected", icon='TRASH')
+        row.operator("hair.clear_strands", text="Clear All", icon='TRASH')
 
 
 class HAIR_PT_adjust(_SubPanel, Panel):
@@ -2065,6 +2131,7 @@ classes = (
     HAIR_OT_reset_width_curve,
     HAIR_OT_rebuild,
     HAIR_OT_clear,
+    HAIR_OT_clear_selected,
     HAIR_OT_add_thickness,
     HAIR_OT_remove_thickness,
     HAIR_OT_bake_thickness,
