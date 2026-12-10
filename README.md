@@ -5,7 +5,7 @@
 A Blender add-on for VRoid-style hair: build a **hairnet** that sets the shape and volume of the hair, draw strands straight onto it as flat ribbons, tune their width, shape and thickness, then split them into separate objects.
 
 - Author: Taka
-- Version: 0.23.0
+- Version: 0.23.1
 - Requires: Blender 4.2 or newer (developed and tested on Blender 5.2)
 - License: see [LICENSE](LICENSE). Free to use, including commercial work. Modifying the tool or selling it is not allowed.
 
@@ -36,7 +36,7 @@ Thickness uses a Solidify modifier driven by a vertex group. Steps 5 and 6 only 
 ## Good to know
 
 - The tools are interactive: Esc, Enter or right-click ends them; Alt, middle mouse and the wheel still navigate the view.
-- Objects made with Create as Separate / Create as One become plain meshes and can never be edited with Steps 3–6 again, even if they came from the same hairnet. Finish your adjustments first.
+- Objects made with Create as Separate / Create as One become plain meshes and can never be edited with any earlier step (Steps 1–7) again, even if they came from the same hairnet. Finish your adjustments first.
 - With only 3 width points the thickness shapes look identical; use Add Width Points to refine them.
 
 ## Reporting problems

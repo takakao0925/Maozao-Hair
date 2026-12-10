@@ -1416,8 +1416,8 @@ class HAIR_OT_edit_hairnet(Operator):
 
 
 PIECES_COLLECTION = "Hair Pieces"
-CREATE_WARNING = ("Once created, this becomes a plain mesh object. It can no longer be edited with "
-                  "Steps 3-6, and this cannot be reversed (only Undo works right after). Continue?")
+CREATE_WARNING = ("Once created, this becomes a plain mesh object. None of the earlier steps (Steps 1-7) "
+                  "can edit it any more, and this cannot be reversed (only Undo works right after). Continue?")
 
 
 
@@ -3402,7 +3402,7 @@ class HAIR_PT_object(_SubPanel, Panel):
         col.separator()
         col.label(text=f"All {n} ribbons -> one object:" if obj is not None else "All ribbons -> one object:")
         col.operator("hair.create_object", icon='OUTLINER_OB_MESH')
-        layout.label(text="Becomes a plain mesh: Steps 3-6 cannot edit it", icon='ERROR')
+        layout.label(text="Becomes a plain mesh: Steps 1-7 cannot edit it", icon='ERROR')
         layout.label(text="Finished objects go to 'Hair Pieces'", icon='INFO')
 
 
