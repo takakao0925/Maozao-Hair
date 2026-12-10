@@ -63,6 +63,29 @@ def _width_shape_update(self, context):
         print("Maozao Hair: width preset failed:", exc)
 
 
+def _row_width_get(self):
+    try:
+        obj = get_strands_object(bpy.context, create=False)
+        rows = strand_row_indices(obj.data, self.adj_strand)
+        r = min(max(self.adj_row, 1), len(rows)) - 1
+        return strand_row_width(obj, rows[r])
+    except Exception:
+        return 0.0
+
+
+def _row_width_set(self, value):
+    try:
+        ctx = bpy.context
+        obj = get_strands_object(ctx, create=False)
+        rows = strand_row_indices(obj.data, self.adj_strand)
+        r = min(max(self.adj_row, 1), len(rows)) - 1
+        scale_row_width(ctx, obj, rows[r], max(value, 1e-5))
+        obj.data.update()
+        commit_strand_edit(obj, self.adj_strand)
+    except Exception as exc:
+        print("Maozao Hair: row width edit failed:", exc)
+
+
 def _smooth_update(self, context):
     """Smooth toggle / slider: rebuild the strokes live so the result is visible right away."""
     try:
@@ -195,6 +218,29 @@ class HairToolSettings(PropertyGroup):
         description="How strongly the strokes are smoothed (100% = very smooth, ends stay in place). Updates all strands live",
         default=40.0, min=0.0, max=100.0, subtype='PERCENTAGE', precision=0,
         update=_smooth_update,
+    )
+    adjust_tab: EnumProperty(
+        name="Adjust Mode",
+        items=[
+            ('VERTEX', "Vertex", "Move centerline rows or single vertices by dragging"),
+            ('WIDTH', "Width", "Pick a strand, pick one of its rows, set that row's width"),
+            ('CURVE', "Curve", "Pick a strand and shape its width along the strand with a curve"),
+        ],
+        default='VERTEX',
+    )
+    adj_strand: IntProperty(name="Selected Strand", default=-1)
+    adj_row: IntProperty(name="Row", description="Which row (1 = root) of the selected strand",
+                         default=1, min=1, max=64)
+    adj_row_width: FloatProperty(
+        name="Row Width",
+        description="Width of the selected row of the selected strand (the row keeps its center)",
+        get=_row_width_get, set=_row_width_set,
+        min=0.0, soft_max=0.1, unit='LENGTH', precision=4,
+    )
+    adj_curve_max: FloatProperty(
+        name="Max Width",
+        description="Width where the curve below equals 1 (starts as the strand's widest row)",
+        default=0.02, min=0.0, soft_max=0.1, unit='LENGTH', precision=4,
     )
     snap_to_net: BoolProperty(
         name="Snap to Hairnet",
@@ -1485,12 +1531,198 @@ def snap_all_to_hairnet(context):
     return len(me.vertices)
 
 
+def strand_row_indices(me, sid):
+    """Vertex indices of one strand: a list of rows, each ordered by column."""
+    n = len(me.vertices)
+    a_s = me.attributes.get(ATTR_STRAND)
+    if n == 0 or a_s is None:
+        return []
+    sids, rows, cols = [0] * n, [0] * n, [0] * n
+    a_s.data.foreach_get("value", sids)
+    me.attributes[ATTR_ROW].data.foreach_get("value", rows)
+    me.attributes[ATTR_COL].data.foreach_get("value", cols)
+    cells = {}
+    for i in range(n):
+        if sids[i] == sid:
+            cells.setdefault(rows[i], []).append((cols[i], i))
+    return [[i for _c, i in sorted(cells[r])] for r in sorted(cells)]
+
+
+def strand_row_width(obj, idxs):
+    mw, me = obj.matrix_world, obj.data
+    return ((mw @ me.vertices[idxs[0]].co) - (mw @ me.vertices[idxs[-1]].co)).length
+
+
+def scale_row_width(context, obj, idxs, new_width):
+    """Scale one row about its center so its edge-to-edge width becomes new_width.
+
+    With Snap to Hairnet on, snapping bends the row a little, so the scale is repeated
+    a few times until the measured width matches.
+    """
+    s = context.scene.hair_tool
+    me, mw = obj.data, obj.matrix_world
+    inv = mw.inverted()
+    snap = s.snap_to_net and s.hairnet is not None
+    for _ in range(4 if snap else 1):
+        pts = [mw @ me.vertices[i].co for i in idxs]
+        center = sum(pts, Vector()) / len(pts)
+        old = (pts[0] - pts[-1]).length
+        if old < 1e-9 or abs(old - new_width) < 1e-6:
+            return
+        k = new_width / old
+        for i, p in zip(idxs, pts):
+            q = center + (p - center) * k
+            if snap:
+                q = snap_to_hairnet(s.hairnet, q, s.surface_offset)
+            me.vertices[i].co = inv @ q
+
+
+def commit_strand_edit(obj, sid):
+    """A strand was edited by hand: remember its shape as the base for Smooth."""
+    drop_raw({sid})
+    grid = _collect_grids(obj.data).get(sid)
+    if grid:
+        store_adjusted_base({sid: grid})
+
+
+def pick_ribbon(context, area, event):
+    """(strand id, outline points) of the ribbon face under the mouse nearest to the viewer."""
+    region = viewport_region_at(area, event)
+    if region is None:
+        return None, []
+    rv3d = area.spaces.active.region_3d
+    obj = get_strands_object(context, create=False)
+    if obj is None:
+        return None, []
+    me, mw = obj.data, obj.matrix_world
+    a_sid = me.attributes.get(ATTR_STRAND)
+    if a_sid is None:
+        return None, []
+    mouse = Vector((event.mouse_x - region.x, event.mouse_y - region.y))
+    view = rv3d.view_matrix
+    proj = {}
+    for v in me.vertices:
+        w = mw @ v.co
+        proj[v.index] = (view3d_utils.location_3d_to_region_2d(region, rv3d, w), (view @ w).z)
+    best, best_z = None, -1e30
+    for poly in me.polygons:
+        pts = [proj[i][0] for i in poly.vertices]
+        if any(p is None for p in pts):
+            continue
+        if _point_in_poly(mouse, pts):
+            z = sum(proj[i][1] for i in poly.vertices) / len(poly.vertices)
+            if z > best_z:                      # camera looks down -Z: larger z = closer
+                best, best_z = a_sid.data[poly.vertices[0]].value, z
+    if best is None:
+        return None, []
+    return best, strand_outline(obj, best)
+
+
+def strand_outline(obj, sid):
+    rows = strand_row_indices(obj.data, sid)
+    if not rows:
+        return []
+    mw, me = obj.matrix_world, obj.data
+    out = [mw @ me.vertices[r[0]].co for r in rows] + [mw @ me.vertices[r[-1]].co for r in reversed(rows)]
+    out.append(out[0])
+    return out
+
+
+# --- width curve of ONE strand (separate from the Step 2 curve used for new strands) ---
+
+STRAND_CURVE_TREE = "Maozao_HairStrandCurve"
+STRAND_CURVE_NODE = "StrandCurve"
+
+
+def get_strand_curve_node():
+    tree = bpy.data.node_groups.get(STRAND_CURVE_TREE)
+    return tree.nodes.get(STRAND_CURVE_NODE) if tree is not None else None
+
+
+def ensure_strand_curve():
+    tree = bpy.data.node_groups.get(STRAND_CURVE_TREE)
+    if tree is None or tree.bl_idname != 'ShaderNodeTree':
+        tree = bpy.data.node_groups.new(STRAND_CURVE_TREE, 'ShaderNodeTree')
+        tree.use_fake_user = True
+    node = tree.nodes.get(STRAND_CURVE_NODE)
+    if node is None:
+        node = tree.nodes.new('ShaderNodeFloatCurve')
+        node.name = STRAND_CURVE_NODE
+        reset_width_mapping(node.mapping, [(0.0, 1.0), (1.0, 1.0)])
+    return node
+
+
+def load_strand_curve(context):
+    """Fill the curve editor with the selected strand's current width profile."""
+    s = context.scene.hair_tool
+    obj = get_strands_object(context, create=False)
+    if obj is None or s.adj_strand < 0:
+        return False
+    rows = strand_row_indices(obj.data, s.adj_strand)
+    if len(rows) < 2:
+        return False
+    widths = [strand_row_width(obj, r) for r in rows]
+    top = max(max(widths), 1e-6)
+    pts = []
+    for k in range(6):
+        pos = k / 5.0 * (len(widths) - 1)
+        a = int(pos)
+        b = min(a + 1, len(widths) - 1)
+        w = widths[a] + (widths[b] - widths[a]) * (pos - a)
+        pts.append((k / 5.0, max(0.0, min(1.0, w / top))))
+    node = ensure_strand_curve()
+    reset_width_mapping(node.mapping, pts)
+    s.adj_curve_max = top
+    return True
+
+
+def apply_strand_curve(context):
+    s = context.scene.hair_tool
+    obj = get_strands_object(context, create=False)
+    node = get_strand_curve_node()
+    if obj is None or node is None or s.adj_strand < 0:
+        return 0
+    rows = strand_row_indices(obj.data, s.adj_strand)
+    if len(rows) < 2:
+        return 0
+    mapping = node.mapping
+    mapping.initialize()
+    curve = mapping.curves[0]
+    for r, idxs in enumerate(rows):
+        w = max(1e-5, s.adj_curve_max * mapping.evaluate(curve, r / (len(rows) - 1)))
+        scale_row_width(context, obj, idxs, w)
+    obj.data.update()
+    commit_strand_edit(obj, s.adj_strand)
+    return len(rows)
+
+
+def _selected_strand_overlay(context):
+    """(outline points, selected row points) for the strand picked in the Width / Curve tabs."""
+    s = context.scene.hair_tool
+    if s.adjust_tab == 'VERTEX' or s.adj_strand < 0:
+        return None, None
+    obj = get_strands_object(context, create=False)
+    if obj is None or len(obj.data.vertices) == 0:
+        return None, None
+    rows = strand_row_indices(obj.data, s.adj_strand)
+    if not rows:
+        return None, None
+    mw, me = obj.matrix_world, obj.data
+    outline = strand_outline(obj, s.adj_strand)
+    row = None
+    if s.adjust_tab == 'WIDTH':
+        r = min(max(s.adj_row, 1), len(rows)) - 1
+        row = [mw @ me.vertices[i].co for i in rows[r]]
+    return outline, row
+
+
 def _draw_adjust_overlay():
     if _ADJ["failed"]:
         return
     try:
         hover, active, dots = _ADJ["hover"], _ADJ["active"], _ADJ["dots"]
-        if not hover and not active and not dots:
+        sel_outline, sel_row = _selected_strand_overlay(bpy.context)
+        if not hover and not active and not dots and not sel_outline:
             return
         ribbons = get_strands_object(bpy.context, create=False)
         if ribbons is None or len(ribbons.data.vertices) == 0:
@@ -1504,6 +1736,17 @@ def _draw_adjust_overlay():
         line.uniform_float("viewportSize", (region.width, region.height))
         line.uniform_float("lineWidth", 3.0)
         pt = gpu.shader.from_builtin('UNIFORM_COLOR')
+        if sel_outline:
+            line.uniform_float("color", ADJ_ACTIVE_COLOR)
+            batch_for_shader(line, 'LINE_STRIP', {"pos": [tuple(p) for p in sel_outline]}).draw(line)
+        if sel_row:
+            line.uniform_float("lineWidth", 5.0)
+            line.uniform_float("color", ADJ_HOVER_COLOR)
+            batch_for_shader(line, 'LINE_STRIP', {"pos": [tuple(p) for p in sel_row]}).draw(line)
+            gpu.state.point_size_set(12.0)
+            pt.uniform_float("color", ADJ_HOVER_COLOR)
+            batch_for_shader(pt, 'POINTS', {"pos": [tuple(p) for p in sel_row]}).draw(pt)
+            line.uniform_float("lineWidth", 3.0)
         if dots:
             gpu.state.point_size_set(6.0)
             pt.uniform_float("color", ADJ_DOT_COLOR)
@@ -1712,6 +1955,116 @@ class HAIR_OT_adjust(Operator):
         self._end()
 
 
+class HAIR_OT_select_strand(Operator):
+    bl_idname = "hair.select_strand"
+    bl_label = "Select Strand"
+    bl_description = "Click a ribbon in the viewport to choose the strand to adjust. Right click / Esc cancels"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return (context.mode == 'OBJECT' and context.area is not None and context.area.type == 'VIEW_3D'
+                and get_strands_object(context, create=False) is not None)
+
+    def invoke(self, context, event):
+        obj = get_strands_object(context, create=False)
+        if obj is None or len(obj.data.vertices) == 0:
+            self.report({'ERROR'}, "No ribbons yet - draw a centerline first (Step 3)")
+            return {'CANCELLED'}
+        self.area = context.area
+        self.token = _new_tool_token()
+        _HOVER["edge"] = None
+        _STROKE["pts"] = []
+        _ADJ["hover"], _ADJ["active"], _ADJ["dots"] = [], [], []
+        context.window_manager.modal_handler_add(self)
+        self.area.header_text_set("Select strand: click a ribbon | Alt/MMB/Wheel = navigate | RMB/Esc = cancel")
+        return {'RUNNING_MODAL'}
+
+    def _end(self):
+        _ADJ["hover"] = []
+        self.area.header_text_set(None)
+        self.area.tag_redraw()
+
+    def modal(self, context, event):
+        if self.token != _TOOL["token"]:
+            _ADJ["hover"] = []
+            return {'CANCELLED', 'PASS_THROUGH'}
+        if (event.alt or event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
+                                        'TRACKPADPAN', 'TRACKPADZOOM', 'MOUSEROTATE'}
+                or event.type.startswith('NUMPAD') or event.type.startswith('NDOF')):
+            return {'PASS_THROUGH'}
+        if event.type in {'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
+            self._end()
+            return {'CANCELLED'}
+        if event.type == 'MOUSEMOVE':
+            if viewport_region_at(self.area, event) is None:
+                return {'PASS_THROUGH'}
+            _ADJ["hover"] = pick_ribbon(context, self.area, event)[1]
+            self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+        if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            if viewport_region_at(self.area, event) is None:
+                return {'PASS_THROUGH'}
+            sid, _o = pick_ribbon(context, self.area, event)
+            if sid is None:
+                return {'RUNNING_MODAL'}
+            s = context.scene.hair_tool
+            obj = get_strands_object(context, create=False)
+            rows = strand_row_indices(obj.data, sid)
+            s.adj_strand = sid
+            s.adj_row = max(1, (len(rows) + 1) // 2)
+            load_strand_curve(context)
+            self._end()
+            self.report({'INFO'}, f"Strand {sid} selected ({len(rows)} rows)")
+            return {'FINISHED'}
+        return {'PASS_THROUGH'}
+
+    def cancel(self, context):
+        self._end()
+
+
+class HAIR_OT_select_row(Operator):
+    bl_idname = "hair.select_row"
+    bl_label = "Select Row"
+    bl_options = {'INTERNAL'}
+
+    row: IntProperty(default=1)
+
+    def execute(self, context):
+        context.scene.hair_tool.adj_row = self.row
+        for area in context.screen.areas:
+            area.tag_redraw()
+        return {'FINISHED'}
+
+
+class HAIR_OT_load_strand_curve(Operator):
+    bl_idname = "hair.load_strand_curve"
+    bl_label = "Reload from Strand"
+    bl_description = "Reset the curve to the selected strand's current widths"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        if not load_strand_curve(context):
+            self.report({'WARNING'}, "Select a strand first")
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+class HAIR_OT_apply_strand_curve(Operator):
+    bl_idname = "hair.apply_strand_curve"
+    bl_label = "Apply Curve to Strand"
+    bl_description = "Set every row of the selected strand to Max Width x curve"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        n = apply_strand_curve(context)
+        if not n:
+            self.report({'WARNING'}, "Select a strand first")
+            return {'CANCELLED'}
+        self.report({'INFO'}, f"Updated {n} rows")
+        return {'FINISHED'}
+
+
 class HAIR_OT_snap_all(Operator):
     bl_idname = "hair.snap_all"
     bl_label = "Snap All to Hairnet"
@@ -1892,40 +2245,7 @@ class HAIR_OT_clear_selected(Operator):
         self.area.tag_redraw()
 
     def _pick(self, context, event):
-        """Strand id of the ribbon face under the mouse (nearest to the viewer), with its outline."""
-        region = viewport_region_at(self.area, event)
-        if region is None:
-            return None, []
-        rv3d = self.area.spaces.active.region_3d
-        obj = get_strands_object(context, create=False)
-        me, mw = obj.data, obj.matrix_world
-        a_sid = me.attributes.get(ATTR_STRAND)
-        if a_sid is None:
-            return None, []
-        mouse = Vector((event.mouse_x - region.x, event.mouse_y - region.y))
-        view = rv3d.view_matrix
-        proj = {}
-        for v in me.vertices:
-            w = mw @ v.co
-            p2 = view3d_utils.location_3d_to_region_2d(region, rv3d, w)
-            proj[v.index] = (p2, (view @ w).z)
-        best, best_z = None, -1e30
-        for poly in me.polygons:
-            pts = [proj[i][0] for i in poly.vertices]
-            if any(p is None for p in pts):
-                continue
-            if _point_in_poly(mouse, pts):
-                z = sum(proj[i][1] for i in poly.vertices) / len(poly.vertices)
-                if z > best_z:                      # camera looks down -Z: larger z = closer
-                    best, best_z = a_sid.data[poly.vertices[0]].value, z
-        if best is None:
-            return None, []
-        grid = _collect_grids(me).get(best)
-        outline = []
-        if grid:
-            outline = ([mw @ r[0] for r in grid] + [mw @ r[-1] for r in reversed(grid)])
-            outline.append(outline[0])
-        return best, outline
+        return pick_ribbon(context, self.area, event)
 
     def modal(self, context, event):
         if self.token != _TOOL["token"]:
@@ -2197,17 +2517,63 @@ class HAIR_PT_adjust(_SubPanel, Panel):
     bl_idname = "HAIR_PT_adjust"
     bl_order = 3
 
+    def _strand_header(self, layout, context, s):
+        obj = get_strands_object(context, create=False)
+        rows = strand_row_indices(obj.data, s.adj_strand) if obj is not None and s.adj_strand >= 0 else []
+        box = layout.box()
+        if rows:
+            box.label(text=f"Strand {s.adj_strand}  -  {len(rows)} rows", icon='MESH_GRID')
+        else:
+            box.alert = True
+            box.label(text="No strand selected yet", icon='INFO')
+        box.operator("hair.select_strand", text="Select Strand" if not rows else "Select Another Strand",
+                     icon='RESTRICT_SELECT_OFF')
+        return rows
+
     def draw(self, context):
         layout = self.layout
         s = context.scene.hair_tool
-        row = layout.row()
-        row.prop(s, "snap_to_net", toggle=True, text="Snap to Hairnet: " + ("On" if s.snap_to_net else "Off"))
-        layout.label(text="Move Centerline = whole row  |  Vertices = one point")
-        op = layout.operator("hair.adjust_strands", text="Move Centerline", icon='ORIENTATION_CURSOR')
-        op.mode = 'CENTER'
-        op = layout.operator("hair.adjust_strands", text="Adjust Vertices (one by one)", icon='ARROW_LEFTRIGHT')
-        op.mode = 'WIDTH'
-        layout.operator("hair.snap_all", icon='SNAP_FACE')
+        layout.row().prop(s, "adjust_tab", expand=True)
+
+        if s.adjust_tab == 'VERTEX':
+            row = layout.row()
+            row.prop(s, "snap_to_net", toggle=True,
+                     text="Snap to Hairnet: " + ("On" if s.snap_to_net else "Off"))
+            layout.label(text="Move Centerline = whole row  |  Vertices = one point")
+            op = layout.operator("hair.adjust_strands", text="Move Centerline", icon='ORIENTATION_CURSOR')
+            op.mode = 'CENTER'
+            op = layout.operator("hair.adjust_strands", text="Adjust Vertices (one by one)", icon='ARROW_LEFTRIGHT')
+            op.mode = 'WIDTH'
+            layout.operator("hair.snap_all", icon='SNAP_FACE')
+
+        elif s.adjust_tab == 'WIDTH':
+            rows = self._strand_header(layout, context, s)
+            if rows:
+                n = len(rows)
+                layout.label(text="Pick a row (1 = root, %d = tip):" % n)
+                grid = layout.grid_flow(row_major=True, columns=7, even_columns=True, align=True)
+                cur = min(max(s.adj_row, 1), n)
+                for r in range(1, n + 1):
+                    op = grid.operator("hair.select_row", text=str(r), depress=(r == cur))
+                    op.row = r
+                layout.prop(s, "adj_row_width", slider=True)
+                layout.row().prop(s, "snap_to_net", toggle=True,
+                                  text="Snap to Hairnet: " + ("On" if s.snap_to_net else "Off"))
+
+        else:  # CURVE
+            rows = self._strand_header(layout, context, s)
+            if rows:
+                node = get_strand_curve_node()
+                if node is None:
+                    layout.operator("hair.load_strand_curve", icon='FILE_REFRESH')
+                else:
+                    layout.label(text="Width along this strand  (left = root, right = tip)")
+                    layout.template_curve_mapping(node, "mapping", type='NONE', levels=False, brush=False,
+                                                  use_negative_slope=False, show_tone=False, show_presets=False)
+                    layout.prop(s, "adj_curve_max", slider=True)
+                    layout.operator("hair.apply_strand_curve", icon='CHECKMARK')
+                    layout.operator("hair.load_strand_curve", icon='FILE_REFRESH')
+
         layout.label(text="Smooth (Step 3) can include adjusted strands", icon='INFO')
 
 
@@ -2248,6 +2614,10 @@ classes = (
     HAIR_OT_sample_width,
     HAIR_OT_adjust,
     HAIR_OT_snap_all,
+    HAIR_OT_select_strand,
+    HAIR_OT_select_row,
+    HAIR_OT_load_strand_curve,
+    HAIR_OT_apply_strand_curve,
     HAIR_OT_clear_width_sample,
     HAIR_OT_create_width_curve,
     HAIR_OT_reset_width_curve,
