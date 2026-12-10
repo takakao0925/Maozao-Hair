@@ -3193,8 +3193,9 @@ class HAIR_PT_draw(_SubPanel, Panel):
 
 
 class HAIR_PT_adjust(_SubPanel, Panel):
-    bl_label = "Step 4: Adjust Shape"
+    bl_label = "Step 4: Adjust Shape (Optional)"
     bl_idname = "HAIR_PT_adjust"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_order = 3
 
     def _strand_header(self, layout, context, s):
@@ -3300,8 +3301,9 @@ class HAIR_PT_thickness(_SubPanel, Panel):
 
 
 class HAIR_PT_thickness_adjust(_SubPanel, Panel):
-    bl_label = "Step 6: Adjust Thickness (one strand)"
+    bl_label = "Step 6: Adjust Thickness (Optional)"
     bl_idname = "HAIR_PT_thickness_adjust"
+    bl_options = {'DEFAULT_CLOSED'}
     bl_order = 5
 
     def draw(self, context):
