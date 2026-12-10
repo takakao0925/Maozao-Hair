@@ -3332,7 +3332,7 @@ class HAIR_PT_object(_SubPanel, Panel):
         n = ribbon_count(context)
         layout.prop(s, "piece_name")
         col = layout.column()
-        col.label(text="Pick some ribbons -> their own object:")
+        col.label(text="Pick some ribbons -> Enter:")
         col.operator("hair.create_separate", icon='RESTRICT_SELECT_OFF')
         col.separator()
         col.label(text=f"All {n} ribbons -> one object:" if obj is not None else "All ribbons -> one object:")
