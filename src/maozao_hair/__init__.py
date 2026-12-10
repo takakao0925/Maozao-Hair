@@ -2061,8 +2061,13 @@ class HAIR_PT_draw(_SubPanel, Panel):
         col = layout.column(align=True)
         col.prop(s, "point_count", slider=True)
         col.prop(s, "width_points", slider=True)
+        layout.operator("hair.rebuild_strands", icon='FILE_REFRESH')
+        layout.prop(s, "only_selected")
 
         layout.separator()
+        row = layout.row(align=True)
+        row.operator("hair.clear_selected", text="Clear Selected", icon='TRASH')
+        row.operator("hair.clear_strands", text="Clear All", icon='TRASH')
         count = ribbon_count(context)
         layout.label(text=f"Ribbons in scene: {count}", icon='MESH_GRID')
         stray = stray_ribbon_count(context)
@@ -2072,11 +2077,6 @@ class HAIR_PT_draw(_SubPanel, Panel):
             box.label(text=f"{stray} ribbons are far from the hairnet", icon='ERROR')
             box.label(text="(hairnet moved/scaled after drawing?)")
             box.label(text="Clear All Ribbons, or Snap All in Step 4")
-        layout.prop(s, "only_selected")
-        layout.operator("hair.rebuild_strands", icon='FILE_REFRESH')
-        row = layout.row(align=True)
-        row.operator("hair.clear_selected", text="Clear Selected", icon='TRASH')
-        row.operator("hair.clear_strands", text="Clear All", icon='TRASH')
 
 
 class HAIR_PT_adjust(_SubPanel, Panel):
