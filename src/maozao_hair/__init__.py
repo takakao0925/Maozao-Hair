@@ -2200,6 +2200,19 @@ class HAIR_OT_select_strand(Operator):
         self._end()
 
 
+class HAIR_OT_deselect_strand(Operator):
+    bl_idname = "hair.deselect_strand"
+    bl_label = "Deselect Strand"
+    bl_description = "Forget the selected strand (removes its orange outline from the viewport)"
+    bl_options = {'INTERNAL'}
+
+    def execute(self, context):
+        context.scene.hair_tool.adj_strand = -1
+        for area in context.screen.areas:
+            area.tag_redraw()
+        return {'FINISHED'}
+
+
 class HAIR_OT_reset_strand_thickness(Operator):
     bl_idname = "hair.reset_strand_thickness"
     bl_label = "Reset to Step 5"
@@ -2771,8 +2784,11 @@ class HAIR_PT_adjust(_SubPanel, Panel):
         else:
             box.alert = True
             box.label(text="No strand selected yet", icon='INFO')
-        box.operator("hair.select_strand", text="Select Strand" if not rows else "Select Another Strand",
+        row = box.row(align=True)
+        row.operator("hair.select_strand", text="Select Strand" if not rows else "Select Another Strand",
                      icon='RESTRICT_SELECT_OFF')
+        if rows:
+            row.operator("hair.deselect_strand", text="", icon='X')
         return rows
 
     def draw(self, context):
@@ -2823,6 +2839,16 @@ class HAIR_PT_adjust(_SubPanel, Panel):
         layout.label(text="Smooth (Step 3) can include adjusted strands", icon='INFO')
 
 
+def _thickness_not_applied_banner(layout, obj):
+    """Without the Solidify modifier the thickness settings have no visible effect."""
+    if obj is not None and len(obj.data.vertices) > 0 and obj.modifiers.get(MOD_NAME) is None:
+        box = layout.box()
+        box.alert = True
+        box.label(text="Thickness is not applied yet,", icon='ERROR')
+        box.label(text="so these settings show nothing.")
+        box.operator("hair.add_thickness", text="Apply Thickness", icon='MOD_SOLIDIFY')
+
+
 class HAIR_PT_thickness(_SubPanel, Panel):
     bl_label = "Step 5: Thickness (all strands)"
     bl_idname = "HAIR_PT_thickness"
@@ -2832,6 +2858,7 @@ class HAIR_PT_thickness(_SubPanel, Panel):
         layout = self.layout
         s = context.scene.hair_tool
         obj = get_strands_object(context, create=False)
+        _thickness_not_applied_banner(layout, obj)
         layout.label(text="Default for every strand", icon='INFO')
         layout.prop(s, "thickness_shape")
         col = layout.column(align=True)
@@ -2869,9 +2896,13 @@ class HAIR_PT_thickness_adjust(_SubPanel, Panel):
         else:
             box.alert = True
             box.label(text="No strand selected yet", icon='INFO')
-        op = box.operator("hair.select_strand", text="Select Strand" if not have else "Select Another Strand",
+        row = box.row(align=True)
+        op = row.operator("hair.select_strand", text="Select Strand" if not have else "Select Another Strand",
                           icon='RESTRICT_SELECT_OFF')
         op.for_thickness = True
+        if have:
+            row.operator("hair.deselect_strand", text="", icon='X')
+        _thickness_not_applied_banner(layout, obj)
         if have:
             layout.prop(s, "str_shape")
             col = layout.column(align=True)
@@ -2910,6 +2941,7 @@ classes = (
     HAIR_OT_adjust,
     HAIR_OT_snap_all,
     HAIR_OT_select_strand,
+    HAIR_OT_deselect_strand,
     HAIR_OT_reset_strand_thickness,
     HAIR_OT_select_row,
     HAIR_OT_load_strand_curve,
