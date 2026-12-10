@@ -300,6 +300,9 @@ class HairToolSettings(PropertyGroup):
         default='VERTEX',
         update=_adjust_tab_update,
     )
+    open_step: StringProperty(
+        name="Open Step", description="Which step is expanded (only one at a time)", default="hairnet",
+    )
     piece_name: StringProperty(
         name="Name",
         description="Name of the finished hair piece object (Blender adds .001, .002 ... when it already exists)",
@@ -3155,13 +3158,15 @@ class _SubPanel:
 
 
 class HAIR_PT_smooth(_SubPanel, Panel):
-    bl_label = "Smooth (all strands)"
+    bl_label = "Smooth"
     bl_idname = "HAIR_PT_smooth"
     bl_order = 0
+    bl_options = {'HIDE_HEADER'}      # always visible: it applies to every strand
 
     def draw(self, context):
         layout = self.layout
         s = context.scene.hair_tool
+        layout.label(text="Smooth")
         layout.prop(s, "use_smooth")
         if s.use_smooth:
             layout.prop(s, "smooth_amount", slider=True)
@@ -3492,11 +3497,64 @@ class HAIR_PT_object(_SubPanel, Panel):
         layout.label(text="Finished objects go to 'Hair Pieces'", icon='INFO')
 
 
+class HAIR_OT_open_step(Operator):
+    bl_idname = "hair.open_step"
+    bl_label = "Open Step"
+    bl_description = "Expand this step and collapse all the others (click again to collapse it)"
+    bl_options = {'INTERNAL'}
+
+    step: StringProperty()
+
+    def execute(self, context):
+        s = context.scene.hair_tool
+        s.open_step = "" if s.open_step == self.step else self.step
+        for area in context.screen.areas:
+            area.tag_redraw()
+        return {'FINISHED'}
+
+
+# --- accordion: only one step panel is open at a time ---
+# every step becomes a header button + a body panel that is only shown while that step is open
+_STEP_PANELS = [
+    ("hairnet", HAIR_PT_hairnet), ("width", HAIR_PT_width),
+    ("draw", HAIR_PT_draw), ("adjust", HAIR_PT_adjust), ("thickness", HAIR_PT_thickness),
+    ("thickness_adjust", HAIR_PT_thickness_adjust), ("apply", HAIR_PT_thickness_apply),
+    ("object", HAIR_PT_object),
+]
+
+
+def _make_step_header(key, body, index):
+    def draw(self, context):
+        is_open = context.scene.hair_tool.open_step == key
+        op = self.layout.operator("hair.open_step", text=body.bl_label,
+                                  icon='TRIA_DOWN' if is_open else 'TRIA_RIGHT')
+        op.step = key
+    return type("HAIR_PT_hdr_" + key, (_SubPanel, Panel), {
+        "bl_label": body.bl_label, "bl_idname": "HAIR_PT_hdr_" + key, "bl_order": 2 * index + 2,
+        "bl_options": {'HIDE_HEADER'}, "draw": draw,
+    })
+
+
+def _make_poll(key):
+    def poll(cls, context):
+        return context.scene.hair_tool.open_step == key
+    return classmethod(poll)
+
+
+_STEP_HEADERS = []
+for _i, (_key, _body) in enumerate(_STEP_PANELS):
+    _body.bl_options = {'HIDE_HEADER'}
+    _body.bl_order = 2 * _i + 3
+    _body.poll = _make_poll(_key)
+    _STEP_HEADERS.append(_make_step_header(_key, _body, _i))
+
+
 for _cls in (HAIR_OT_draw_strands, HAIR_OT_sample_width, HAIR_OT_adjust, HAIR_OT_select_strand,
              HAIR_OT_clear_selected, HAIR_OT_create_separate):
     _wrap_tool(_cls)
 
 classes = (
+    HAIR_OT_open_step,
     HairToolSettings,
     HAIR_OT_add_hairnet,
     HAIR_OT_regenerate_hairnet,
@@ -3538,6 +3596,7 @@ classes = (
     HAIR_PT_thickness_apply,
     HAIR_PT_object,
 )
+classes = classes + tuple(_STEP_HEADERS)
 
 
 @persistent

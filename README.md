@@ -5,7 +5,7 @@
 A Blender add-on for VRoid-style hair: build a **hairnet** that sets the shape and volume of the hair, draw strands straight onto it as flat ribbons, tune their width, shape and thickness, then split them into separate objects.
 
 - Author: Taka
-- Version: 0.25.1
+- Version: 0.26.0
 - Requires: Blender 4.2 or newer (developed and tested on Blender 5.2)
 - License: see [LICENSE](LICENSE). Free to use, including commercial work. Modifying the tool or selling it is not allowed.
 
@@ -20,7 +20,9 @@ When updating, save your file and fully restart Blender.
 
 ## Workflow
 
-At the very top, the **Smooth** panel (on/off and Smoothness, plus whether hand-adjusted strands are smoothed too) applies to every strand until it is turned into an object.
+Only one step is expanded at a time: click a step's title to open it and the previous one collapses.
+
+At the very top, the always-visible **Smooth** panel (on/off and Smoothness, plus whether hand-adjusted strands are smoothed too) applies to every strand until it is turned into an object.
 
 | Step | What it does |
 |---|---|
