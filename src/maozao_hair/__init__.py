@@ -79,7 +79,7 @@ def _row_width_set(self, value):
         obj = get_strands_object(ctx, create=False)
         rows = strand_row_indices(obj.data, self.adj_strand)
         r = min(max(self.adj_row, 1), len(rows)) - 1
-        scale_row_width(ctx, obj, rows[r], max(value, 1e-5))
+        scale_row_width(ctx, obj, rows[r], max(value, 1e-5), row_side_direction(obj, rows, r))
         obj.data.update()
         commit_strand_edit(obj, self.adj_strand)
     except Exception as exc:
@@ -1555,7 +1555,20 @@ def strand_row_width(obj, idxs):
     return ((mw @ me.vertices[idxs[0]].co) - (mw @ me.vertices[idxs[-1]].co)).length
 
 
-def scale_row_width(context, obj, idxs, new_width):
+def row_side_direction(obj, rows, r):
+    """Unit vector across row r (first column minus last), borrowed from the nearest row that has width."""
+    mw, me = obj.matrix_world, obj.data
+    for d in range(len(rows)):
+        for k in (r - d, r + d):
+            if 0 <= k < len(rows):
+                idxs = rows[k]
+                v = (mw @ me.vertices[idxs[0]].co) - (mw @ me.vertices[idxs[-1]].co)
+                if v.length > 1e-7:
+                    return v.normalized()
+    return None
+
+
+def scale_row_width(context, obj, idxs, new_width, fallback_dir=None):
     """Scale one row about its center so its edge-to-edge width becomes new_width.
 
     With Snap to Hairnet on, snapping bends the row a little, so the scale is repeated
@@ -1569,11 +1582,19 @@ def scale_row_width(context, obj, idxs, new_width):
         pts = [mw @ me.vertices[i].co for i in idxs]
         center = sum(pts, Vector()) / len(pts)
         old = (pts[0] - pts[-1]).length
-        if old < 1e-9 or abs(old - new_width) < 1e-6:
+        if old < 1e-9:
+            if fallback_dir is None:
+                return
+            # zero-width row (e.g. a sharp tip): there is no side direction to scale, so lay the row
+            # out along the direction borrowed from a neighbouring row
+            n = len(idxs)
+            targets = [center + fallback_dir * (new_width * 0.5 * (1.0 - 2.0 * c / (n - 1))) for c in range(n)]
+        elif abs(old - new_width) < 1e-6:
             return
-        k = new_width / old
-        for i, p in zip(idxs, pts):
-            q = center + (p - center) * k
+        else:
+            k = new_width / old
+            targets = [center + (p - center) * k for p in pts]
+        for i, q in zip(idxs, targets):
             if snap:
                 q = snap_to_hairnet(s.hairnet, q, s.surface_offset)
             me.vertices[i].co = inv @ q
@@ -1675,6 +1696,7 @@ def load_strand_curve(context):
     node = ensure_strand_curve()
     reset_width_mapping(node.mapping, pts)
     s.adj_curve_max = top
+    _LIVE["sig"] = _strand_curve_signature(context)     # loaded, not edited: do not re-apply
     return True
 
 
@@ -1692,10 +1714,47 @@ def apply_strand_curve(context):
     curve = mapping.curves[0]
     for r, idxs in enumerate(rows):
         w = max(1e-5, s.adj_curve_max * mapping.evaluate(curve, r / (len(rows) - 1)))
-        scale_row_width(context, obj, idxs, w)
+        scale_row_width(context, obj, idxs, w, row_side_direction(obj, rows, r))
     obj.data.update()
     commit_strand_edit(obj, s.adj_strand)
     return len(rows)
+
+
+_LIVE = {"sig": None}
+
+
+def _strand_curve_signature(context):
+    s = context.scene.hair_tool
+    node = get_strand_curve_node()
+    if node is None:
+        return None
+    pts = tuple((round(p.location[0], 5), round(p.location[1], 5), p.handle_type)
+                for p in node.mapping.curves[0].points)
+    return (s.adj_strand, round(s.adj_curve_max, 6), pts)
+
+
+def _live_curve_timer():
+    """While the Curve tab is open, apply curve edits to the selected strand as they happen."""
+    try:
+        ctx = bpy.context
+        s = ctx.scene.hair_tool
+        if s.adjust_tab != 'CURVE' or s.adj_strand < 0 or ctx.mode != 'OBJECT':
+            _LIVE["sig"] = None
+            return 0.2
+        sig = _strand_curve_signature(ctx)
+        if sig is None:
+            return 0.2
+        if _LIVE["sig"] is None:
+            _LIVE["sig"] = sig            # first look: nothing to apply yet
+        elif sig != _LIVE["sig"]:
+            _LIVE["sig"] = sig
+            apply_strand_curve(ctx)
+            for win in ctx.window_manager.windows:
+                for area in win.screen.areas:
+                    area.tag_redraw()
+    except Exception:
+        pass
+    return 0.1
 
 
 def _selected_strand_overlay(context):
@@ -2054,8 +2113,8 @@ class HAIR_OT_load_strand_curve(Operator):
 
 class HAIR_OT_apply_strand_curve(Operator):
     bl_idname = "hair.apply_strand_curve"
-    bl_label = "Apply Curve to Strand"
-    bl_description = "Set every row of the selected strand to Max Width x curve"
+    bl_label = "Apply Curve Now"
+    bl_description = "Set every row of the selected strand to Max Width x curve (this also happens automatically while you edit)"
     bl_options = {'REGISTER', 'UNDO'}
 
     def execute(self, context):
@@ -2613,6 +2672,7 @@ class HAIR_PT_adjust(_SubPanel, Panel):
                     layout.operator("hair.load_strand_curve", icon='FILE_REFRESH')
                 else:
                     layout.label(text="Width along this strand  (left = root, right = tip)")
+                    layout.label(text="Edits apply to the strand live", icon='INFO')
                     layout.template_curve_mapping(node, "mapping", type='NONE', levels=False, brush=False,
                                                   use_negative_slope=False, show_tone=False, show_presets=False)
                     layout.prop(s, "adj_curve_max", slider=True)
@@ -2713,6 +2773,7 @@ def register():
     bpy.types.Scene.hair_tool = PointerProperty(type=HairToolSettings)
     bpy.app.handlers.load_post.append(_on_load_post)
     bpy.app.timers.register(_ensure_later, first_interval=0.3)
+    bpy.app.timers.register(_live_curve_timer, first_interval=0.5)
     if not bpy.app.background:
         _DRAW["failed"] = False
         _DRAW["handle"] = bpy.types.SpaceView3D.draw_handler_add(
@@ -2732,6 +2793,8 @@ def unregister():
     _HOVER["edge"] = None
     if _on_load_post in bpy.app.handlers.load_post:
         bpy.app.handlers.load_post.remove(_on_load_post)
+    if bpy.app.timers.is_registered(_live_curve_timer):
+        bpy.app.timers.unregister(_live_curve_timer)
     if bpy.app.timers.is_registered(_ensure_later):
         bpy.app.timers.unregister(_ensure_later)
     del bpy.types.Scene.hair_tool
