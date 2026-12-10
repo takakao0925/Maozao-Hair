@@ -5,7 +5,7 @@
 Blender 外掛：仿 VRoid 的做法，先建立一個 **Hairnet（髮網）** 決定頭髮的弧度與體積，再直接在髮網上畫出一條條髮絲（髮片），並調整寬度、形狀與厚度，最後拆成獨立的物件。
 
 - 作者：Taka
-- 版本：0.23.1
+- 版本：0.24.0
 - 需求：Blender 4.2 以上（以 Blender 5.2 開發測試）
 - 授權：見 [LICENSE](LICENSE)（可免費使用，包含商業用途；不可修改、不可販售本工具）
 
@@ -23,7 +23,7 @@ Blender 外掛：仿 VRoid 的做法，先建立一個 **Hairnet（髮網）** �
 | 步驟 | 做什麼 |
 |---|---|
 | Step 1: Hairnet | 新增或指定髮網（鳥籠狀網格），可在 Edit Mode 調整形狀。每個髮網各自擁有一份髮片 |
-| Step 2: Width | 設定髮片寬度：手動輸入或在髮網邊緣上取樣；用曲線決定沿髮絲的寬度變化，內建 Default、Straight Hair、Flat、Droplet、Pointed Tip 預設 |
+| Step 2: Width | 設定髮片寬度：手動輸入或在髮網邊緣上取樣；用曲線決定沿髮絲的寬度變化，內建 Default、Straight Hair、Flat、Droplet、Spindle、Pointed Tip 預設 |
 | Step 3: Draw Centerline | 在髮網上畫中心線，自動長出貼合髮網的髮片；可設定每條髮絲的列數與寬度點數、變化量、平滑度 |
 | Step 4: Adjust Shape（選用） | 像 Edit Mode 一樣點選、Shift 加選、框選，移動中心線或個別頂點；可逐條調整寬度與曲線 |
 | Step 5: Thickness | 全部髮絲的厚度、邊緣厚度、斷面形狀、髮尾變薄 |
@@ -35,6 +35,7 @@ Blender 外掛：仿 VRoid 的做法，先建立一個 **Hairnet（髮網）** �
 
 ## 小提醒
 
+- 按鈕變成**藍色**代表這個工具或編輯狀態正在進行中，再按一次同一顆按鈕就會結束（也可以按 Esc 或右鍵）。
 - 繪製、調整等工具是互動式的：按 Esc、Enter 或右鍵結束；Alt、中鍵、滾輪照常轉視角。
 - 用 Create as Separate / One 做出來的物件就是一般的網格，即使來自同一個髮網，也**永遠不能**再用前面任何步驟（Step 1～7）編輯；請先調整好再建立。
 - 髮片只有 3 個寬度點時，不同斷面形狀看起來會一樣，可用 Add Width Points 增加。

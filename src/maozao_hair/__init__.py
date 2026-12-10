@@ -35,17 +35,19 @@ ATTR_T = "hair_t"             # float 0..1 along the strand
 # Thickness callbacks (defined before settings)
 # ----------------------------------------------------------------------------
 
-DEFAULT_WIDTH_POINTS = [(0.0, 0.74), (0.327, 0.99), (0.6547, 0.80), (0.858, 0.42), (1.0, 0.0)]
+DEFAULT_WIDTH_POINTS = [(0.0, 0.63), (0.253, 1.0), (0.582, 0.87), (0.8403, 0.4812), (1.0, 0.0)]
 
 # curve presets: (key, label, description, points)
 WIDTH_PRESETS = [
-    ('DEFAULT', "Default", "Full arch, thick near the root, tapering to a thin tip", DEFAULT_WIDTH_POINTS),
+    ('DEFAULT', "Default", "Steep arch: widest near the root, then falling away to a thin tip", DEFAULT_WIDTH_POINTS),
     ('STRAIGHT', "Straight Hair", "Almost the same width all the way; the end narrows slightly but stays blunt",
      [(0.0, 0.35), (0.24, 0.42), (0.5622, 0.4062), (0.82, 0.26), (1.0, 0.12)]),
     ('FLAT', "Flat", "Exactly the same width from root to tip",
      [(0.0, 0.40), (0.5, 0.40), (1.0, 0.40)]),
     ('DROPLET', "Droplet", "Rounded bulge near the root, then a long taper to a sharp tip",
      [(0.0, 0.37), (0.255, 0.56), (0.54, 0.40), (0.79, 0.18), (1.0, 0.0)]),
+    ('SPINDLE', "Spindle", "Pointed at both ends, fullest in the middle",
+     [(0.0, 0.0), (0.27, 0.62), (0.5, 0.85), (0.73, 0.62), (1.0, 0.0)]),
     ('POINTED', "Pointed Tip", "Narrows steadily to a sharp tip",
      [(0.0, 0.30), (0.2, 0.40), (0.5, 0.32), (0.8, 0.14), (1.0, 0.0)]),
 ]
@@ -619,6 +621,57 @@ def viewport_region_at(area, event):
 def _new_tool_token():
     _TOOL["token"] += 1
     return _TOOL["token"]
+
+
+_ACTIVE = {"name": None, "token": -1}     # which interactive tool is running (for the pressed-button look)
+
+
+def tool_active(name):
+    return _ACTIVE["name"] == name and _ACTIVE["token"] == _TOOL["token"]
+
+
+def _set_active(context, name, token):
+    _ACTIVE["name"], _ACTIVE["token"] = name, token
+    if context.area is not None:
+        context.area.tag_redraw()
+
+
+def _toggle_off(context, name):
+    """Pressing the (highlighted) button of a running tool again switches the tool off."""
+    if not tool_active(name):
+        return False
+    _new_tool_token()                    # the running modal notices and stops itself
+    _ACTIVE["name"] = None
+    _STROKE["pts"] = []
+    _HOVER["edge"] = None
+    if context.area is not None:
+        context.area.header_text_set(None)
+        context.area.tag_redraw()
+    return True
+
+
+def _wrap_tool(cls):
+    """Clear the 'tool running' state whenever the modal operator finishes or is cancelled."""
+    def done(self, context, r):
+        if r is None or (isinstance(r, set) and r & {'FINISHED', 'CANCELLED'}):
+            if _ACTIVE["token"] == getattr(self, "token", None):
+                _ACTIVE["name"] = None
+            if context.area is not None:
+                context.area.tag_redraw()
+        return r
+
+    orig_modal = cls.modal
+
+    def modal(self, context, event):
+        return done(self, context, orig_modal(self, context, event))
+    cls.modal = modal
+    if hasattr(cls, "cancel"):
+        orig_cancel = cls.cancel
+
+        def cancel(self, context):
+            return done(self, context, orig_cancel(self, context))
+        cls.cancel = cancel
+    return cls
 
 
 def _edge_world(net, v0, v1):
@@ -1404,6 +1457,9 @@ class HAIR_OT_edit_hairnet(Operator):
 
     def execute(self, context):
         net = context.scene.hair_tool.hairnet
+        if context.mode == 'EDIT_MESH' and context.edit_object == net:
+            leave_edit_mode(context)          # pressing the highlighted button again ends the edit
+            return {'FINISHED'}
         if context.mode != 'OBJECT':
             bpy.ops.object.mode_set(mode='OBJECT')
         net.hide_set(False)
@@ -1563,10 +1619,13 @@ class HAIR_OT_create_separate(Operator):
         return {'FINISHED'}
 
     def invoke(self, context, event):
+        if _toggle_off(context, "separate"):
+            return {'CANCELLED'}
         if context.mode == 'EDIT_MESH':
             return self.execute(context)
         self.area = context.area
         self.token = _new_tool_token()
+        _set_active(context, "separate", self.token)
         self.sel = set()
         _HOVER["edge"] = None
         _STROKE["pts"] = []
@@ -1694,6 +1753,8 @@ class HAIR_OT_draw_strands(Operator):
         return context.area is not None and context.area.type == 'VIEW_3D'
 
     def invoke(self, context, event):
+        if _toggle_off(context, "draw"):
+            return {'CANCELLED'}
         s = context.scene.hair_tool
         if s.hairnet is None:
             self.report({'ERROR'}, "Set a hairnet first (Add Hairnet or Use Active as Hairnet)")
@@ -1709,6 +1770,7 @@ class HAIR_OT_draw_strands(Operator):
         self.drawing = False
         self.drawn = 0
         self.token = _new_tool_token()    # any older Draw/Sample modal stops itself
+        _set_active(context, "draw", self.token)
         _HOVER["edge"] = None
         _STROKE["pts"] = []
         context.window_manager.modal_handler_add(self)
@@ -1842,6 +1904,8 @@ class HAIR_OT_sample_width(Operator):
         return context.area is not None and context.area.type == 'VIEW_3D'
 
     def invoke(self, context, event):
+        if _toggle_off(context, "sample"):
+            return {'CANCELLED'}
         s = context.scene.hair_tool
         if s.hairnet is None:
             self.report({'ERROR'}, "Set a hairnet first")
@@ -1850,6 +1914,7 @@ class HAIR_OT_sample_width(Operator):
         self.area = context.area
         self.area.header_text_set("Sample width: click a hairnet edge | Alt/MMB/Wheel = navigate | RMB/Esc = cancel")
         self.token = _new_tool_token()    # any older Draw/Sample modal stops itself
+        _set_active(context, "sample", self.token)
         _STROKE["pts"] = []
         context.window_manager.modal_handler_add(self)
         return {'RUNNING_MODAL'}
@@ -2330,6 +2395,8 @@ class HAIR_OT_adjust(Operator):
         return context.area is not None and context.area.type == 'VIEW_3D'
 
     def invoke(self, context, event):
+        if _toggle_off(context, f"adjust_{self.mode}"):
+            return {'CANCELLED'}
         s = context.scene.hair_tool
         if s.hairnet is None:
             self.report({'ERROR'}, "Set a hairnet first")
@@ -2341,6 +2408,7 @@ class HAIR_OT_adjust(Operator):
             return {'CANCELLED'}
         self.area = context.area
         self.token = _new_tool_token()
+        _set_active(context, f"adjust_{self.mode}", self.token)
         self.selected = set()
         self.grab = None
         self.press = None
@@ -2574,6 +2642,8 @@ class HAIR_OT_select_strand(Operator):
                 and get_strands_object(context, create=False) is not None)
 
     def invoke(self, context, event):
+        if _toggle_off(context, f"select_{int(self.for_thickness)}"):
+            return {'CANCELLED'}
         leave_edit_mode(context)
         obj = get_strands_object(context, create=False)
         if obj is None or len(obj.data.vertices) == 0:
@@ -2581,6 +2651,7 @@ class HAIR_OT_select_strand(Operator):
             return {'CANCELLED'}
         self.area = context.area
         self.token = _new_tool_token()
+        _set_active(context, f"select_{int(self.for_thickness)}", self.token)
         _HOVER["edge"] = None
         _STROKE["pts"] = []
         _ADJ["hover"], _ADJ["active"], _ADJ["dots"] = [], [], []
@@ -2921,10 +2992,13 @@ class HAIR_OT_clear_selected(Operator):
 
     # --- Object Mode: click ribbons to delete them ---
     def invoke(self, context, event):
+        if _toggle_off(context, "clear_sel"):
+            return {'CANCELLED'}
         if context.mode == 'EDIT_MESH':
             return self.execute(context)
         self.area = context.area
         self.token = _new_tool_token()
+        _set_active(context, "clear_sel", self.token)
         self.removed = 0
         _HOVER["edge"] = None
         _STROKE["pts"] = []
@@ -3112,7 +3186,8 @@ class HAIR_PT_hairnet(_SubPanel, Panel):
             row.operator("hair.toggle_hairnet",
                          text="Show" if hidden else "Hide",
                          icon='HIDE_ON' if hidden else 'HIDE_OFF')
-            row.operator("hair.edit_hairnet", icon='EDITMODE_HLT')
+            row.operator("hair.edit_hairnet", icon='EDITMODE_HLT',
+                         depress=context.mode == 'EDIT_MESH' and context.edit_object == net)
 
         col = layout.column(align=True)
         col.label(text="Grid")
@@ -3144,16 +3219,16 @@ class HAIR_PT_width(_SubPanel, Panel):
                 hint.label(text="Select an edge on the hairnet", icon='INFO')
                 hint.label(text="Edge width: not selected yet")
                 row = hint.row(align=True)
-                row.operator("hair.sample_width", text="Select Edge", icon='EYEDROPPER')
+                row.operator("hair.sample_width", text="Select Edge", icon='EYEDROPPER', depress=tool_active("sample"))
                 row.operator("hair.clear_width_sample", text="", icon='X')
             else:
                 row = layout.row(align=True)
                 row.prop(s, "sampled_width", text="Edge", slider=True)
-                row.operator("hair.sample_width", text="", icon='EYEDROPPER')
+                row.operator("hair.sample_width", text="", icon='EYEDROPPER', depress=tool_active("sample"))
                 row.operator("hair.clear_width_sample", text="", icon='X')
         else:
             layout.prop(s, "mid_width", slider=True)
-            layout.operator("hair.sample_width", text="Sample from Edge", icon='EYEDROPPER')
+            layout.operator("hair.sample_width", text="Sample from Edge", icon='EYEDROPPER', depress=tool_active("sample"))
         layout.prop(s, "mid_random", slider=True)
 
         # width curve: left = root, right = tip, height = fraction of Max Width
@@ -3184,7 +3259,7 @@ class HAIR_PT_draw(_SubPanel, Panel):
         layout = self.layout
         s = context.scene.hair_tool
 
-        layout.operator("hair.draw_strands", icon='BRUSH_DATA')
+        layout.operator("hair.draw_strands", icon='BRUSH_DATA', depress=tool_active("draw"))
 
         row = layout.row()
         row.prop(s, "mirror_x")
@@ -3210,7 +3285,7 @@ class HAIR_PT_draw(_SubPanel, Panel):
 
         layout.separator()
         row = layout.row(align=True)
-        row.operator("hair.clear_selected", text="Clear Selected (click)", icon='TRASH')
+        row.operator("hair.clear_selected", text="Clear Selected (click)", icon='TRASH', depress=tool_active("clear_sel"))
         row.operator("hair.clear_strands", text="Clear All", icon='TRASH')
         count = ribbon_count(context)
         layout.label(text=f"Ribbons in scene: {count}", icon='MESH_GRID')
@@ -3240,7 +3315,7 @@ class HAIR_PT_adjust(_SubPanel, Panel):
             box.label(text="No strand selected yet", icon='INFO')
         row = box.row(align=True)
         row.operator("hair.select_strand", text="Select Strand" if not rows else "Select Another Strand",
-                     icon='RESTRICT_SELECT_OFF')
+                     icon='RESTRICT_SELECT_OFF', depress=bool(rows) or tool_active("select_0"))
         if rows:
             row.operator("hair.deselect_strand", text="", icon='X')
         return rows
@@ -3255,9 +3330,11 @@ class HAIR_PT_adjust(_SubPanel, Panel):
             row.prop(s, "snap_to_net", toggle=True,
                      text="Snap to Hairnet: " + ("On" if s.snap_to_net else "Off"))
             layout.label(text="Move Centerline = whole row  |  Vertices = one point")
-            op = layout.operator("hair.adjust_strands", text="Move Centerline", icon='ORIENTATION_CURSOR')
+            op = layout.operator("hair.adjust_strands", text="Move Centerline", icon='ORIENTATION_CURSOR',
+                                 depress=tool_active("adjust_CENTER"))
             op.mode = 'CENTER'
-            op = layout.operator("hair.adjust_strands", text="Adjust Vertices (one by one)", icon='ARROW_LEFTRIGHT')
+            op = layout.operator("hair.adjust_strands", text="Adjust Vertices (one by one)", icon='ARROW_LEFTRIGHT',
+                                 depress=tool_active("adjust_WIDTH"))
             op.mode = 'WIDTH'
             layout.operator("hair.snap_all", icon='SNAP_FACE')
 
@@ -3353,7 +3430,7 @@ class HAIR_PT_thickness_adjust(_SubPanel, Panel):
             box.label(text="No strand selected yet", icon='INFO')
         row = box.row(align=True)
         op = row.operator("hair.select_strand", text="Select Strand" if not have else "Select Another Strand",
-                          icon='RESTRICT_SELECT_OFF')
+                          icon='RESTRICT_SELECT_OFF', depress=bool(have) or tool_active("select_1"))
         op.for_thickness = True
         if have:
             row.operator("hair.deselect_strand", text="", icon='X')
@@ -3398,13 +3475,17 @@ class HAIR_PT_object(_SubPanel, Panel):
         layout.prop(s, "piece_name")
         col = layout.column()
         col.label(text="Pick some ribbons -> Enter:")
-        col.operator("hair.create_separate", icon='RESTRICT_SELECT_OFF')
+        col.operator("hair.create_separate", icon='RESTRICT_SELECT_OFF', depress=tool_active("separate"))
         col.separator()
         col.label(text=f"All {n} ribbons -> one object:" if obj is not None else "All ribbons -> one object:")
         col.operator("hair.create_object", icon='OUTLINER_OB_MESH')
         layout.label(text="Becomes a plain mesh: Steps 1-7 cannot edit it", icon='ERROR')
         layout.label(text="Finished objects go to 'Hair Pieces'", icon='INFO')
 
+
+for _cls in (HAIR_OT_draw_strands, HAIR_OT_sample_width, HAIR_OT_adjust, HAIR_OT_select_strand,
+             HAIR_OT_clear_selected, HAIR_OT_create_separate):
+    _wrap_tool(_cls)
 
 classes = (
     HairToolSettings,
