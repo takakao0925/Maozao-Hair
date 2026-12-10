@@ -1013,6 +1013,8 @@ def update_thickness_weights(obj, s):
         w = max(0.0, min(1.0, shape(u)))
         w *= 1.0 - tip_thin * smoothstep(t) ** 2
         vg.add([i], w, 'REPLACE')
+    me.update()
+    obj.update_tag()
     return True
 
 
@@ -2121,6 +2123,49 @@ class HAIR_OT_reset_width_curve(Operator):
         return {'FINISHED'}
 
 
+def refine_grid(grid, n):
+    """Re-sample every row of a grid to n columns (linear along the row), keeping its shape."""
+    cols = len(grid[0])
+    if cols >= n:
+        return grid
+    out = []
+    for row in grid:
+        new = []
+        for c in range(n):
+            f = c / (n - 1) * (cols - 1)
+            a = min(int(f), cols - 2)
+            new.append(row[a].lerp(row[a + 1], f - a))
+        out.append(new)
+    return out
+
+
+class HAIR_OT_refine_width_points(Operator):
+    bl_idname = "hair.refine_width_points"
+    bl_label = "Add Width Points (keep shape)"
+    bl_description = ("Give every ribbon 5 points across its width without changing its shape, widths or "
+                      "hand edits, so Round / Trapezoid thickness shapes can show up")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.mode == 'OBJECT' and get_strands_object(context, create=False) is not None
+
+    def execute(self, context):
+        s = context.scene.hair_tool
+        obj = get_strands_object(context, create=False)
+        n = max(5, s.width_points)
+        grids = _collect_grids(obj.data)
+        _write_grids(obj.data, {k: refine_grid(g, n) for k, g in grids.items()})
+        base = read_adjusted_base()
+        if base:
+            store_adjusted_base({k: refine_grid(g, n) for k, g in base.items()})
+        s.width_points = n
+        if obj.modifiers.get(MOD_NAME):
+            update_thickness_weights(obj, s)
+        self.report({'INFO'}, f"{len(grids)} ribbon(s) now have {n} width points")
+        return {'FINISHED'}
+
+
 class HAIR_OT_rebuild(Operator):
     bl_idname = "hair.rebuild_strands"
     bl_label = "Apply Rows & Width"
@@ -2596,8 +2641,16 @@ class HAIR_PT_thickness(_SubPanel, Panel):
         col.prop(s, "thickness", slider=True)
         col.prop(s, "edge_thickness", slider=True)
         col.prop(s, "tip_thin", slider=True)
-        if s.width_points < 5 and s.thickness_shape in {'ROUND', 'TRAPEZOID'}:
-            layout.label(text="Round / Trapezoid need Width Points 5+", icon='INFO')
+        if s.thickness_shape in {'DIAMOND', 'ROUND', 'TRAPEZOID'}:
+            few = (obj is not None and obj.data.attributes.get(ATTR_COL) is not None
+                   and len(obj.data.vertices) > 0
+                   and max(d.value for d in obj.data.attributes[ATTR_COL].data) + 1 < 5)
+            if few:
+                box = layout.box()
+                box.alert = True
+                box.label(text="Ribbons have only 3 points across,", icon='INFO')
+                box.label(text="so Diamond / Round / Trapezoid look the same.")
+                box.operator("hair.refine_width_points", icon='MOD_SUBSURF')
         row = layout.row(align=True)
         row.operator("hair.bake_thickness", icon='CHECKMARK')
         row.operator("hair.remove_thickness", text="Remove", icon='X')
@@ -2621,6 +2674,7 @@ classes = (
     HAIR_OT_clear_width_sample,
     HAIR_OT_create_width_curve,
     HAIR_OT_reset_width_curve,
+    HAIR_OT_refine_width_points,
     HAIR_OT_rebuild,
     HAIR_OT_clear,
     HAIR_OT_clear_selected,
