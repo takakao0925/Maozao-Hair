@@ -35,11 +35,11 @@ ATTR_T = "hair_t"             # float 0..1 along the strand
 # Thickness callbacks (defined before settings)
 # ----------------------------------------------------------------------------
 
-DEFAULT_WIDTH_POINTS = [(0.0, 0.26), (0.14, 0.35), (0.51, 0.40), (0.7877, 0.275), (1.0, 0.0)]
+DEFAULT_WIDTH_POINTS = [(0.0, 0.74), (0.327, 0.99), (0.6547, 0.80), (0.858, 0.42), (1.0, 0.0)]
 
 # curve presets: (key, label, description, points)
 WIDTH_PRESETS = [
-    ('DEFAULT', "Default", "Gentle arch, thin tip", DEFAULT_WIDTH_POINTS),
+    ('DEFAULT', "Default", "Full arch, thick near the root, tapering to a thin tip", DEFAULT_WIDTH_POINTS),
     ('STRAIGHT', "Straight Hair", "Almost the same width all the way; the end narrows slightly but stays blunt",
      [(0.0, 0.35), (0.24, 0.42), (0.5622, 0.4062), (0.82, 0.26), (1.0, 0.12)]),
     ('FLAT', "Flat", "Exactly the same width from root to tip",
