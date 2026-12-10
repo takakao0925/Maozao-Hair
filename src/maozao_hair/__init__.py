@@ -1,3 +1,4 @@
+import json
 import math
 import random
 
@@ -86,6 +87,41 @@ def _row_width_set(self, value):
         print("Maozao Hair: row width edit failed:", exc)
 
 
+SHAPE_CHOICES = ['GLOBAL', 'DIAMOND', 'ROUND', 'TRAPEZOID']
+
+
+def _ovr_get(self, key, default):
+    try:
+        obj = get_strands_object(bpy.context, create=False)
+        return read_overrides(obj).get(str(self.adj_strand), {}).get(key, default)
+    except Exception:
+        return default
+
+
+def _ovr_set(self, key, value):
+    try:
+        ctx = bpy.context
+        obj = get_strands_object(ctx, create=False)
+        if obj is None or self.adj_strand < 0:
+            return
+        d = read_overrides(obj)
+        d.setdefault(str(self.adj_strand), {})[key] = value
+        write_overrides(obj, d)
+        if obj.modifiers.get(MOD_NAME):
+            apply_thickness(ctx, create=False, weights=True)
+    except Exception as exc:
+        print("Maozao Hair: strand thickness edit failed:", exc)
+
+
+def _str_shape_get(self):
+    v = _ovr_get(self, 'shape', 'GLOBAL')
+    return SHAPE_CHOICES.index(v) if v in SHAPE_CHOICES else 0
+
+
+def _str_shape_set(self, value):
+    _ovr_set(self, 'shape', SHAPE_CHOICES[value])
+
+
 def _smooth_update(self, context):
     """Smooth toggle / slider: rebuild the strokes live so the result is visible right away."""
     try:
@@ -95,7 +131,7 @@ def _smooth_update(self, context):
 
 
 def _thickness_mod_update(self, context):
-    apply_thickness(context, create=False, weights=False)
+    apply_thickness(context, create=False, weights=True)
 
 
 def sync_manual_from_sample(s):
@@ -229,6 +265,36 @@ class HairToolSettings(PropertyGroup):
         default='VERTEX',
     )
     adj_strand: IntProperty(name="Selected Strand", default=-1)
+    adj_for_thickness: BoolProperty(default=False)
+    str_shape: EnumProperty(
+        name="Shape",
+        description="Thickness profile of the selected strand only",
+        items=[
+            ('GLOBAL', "Same as Step 5", "Use the shape chosen in Step 5"),
+            ('DIAMOND', "Diamond", "Pointed ridge in the middle"),
+            ('ROUND', "Round", "Rounded cross-section"),
+            ('TRAPEZOID', "Trapezoid", "Flat top with sloped sides"),
+        ],
+        get=_str_shape_get, set=_str_shape_set,
+    )
+    str_thickness: FloatProperty(
+        name="Thickness", description="Maximum thickness of the selected strand only",
+        get=lambda self: _ovr_get(self, 'thickness', self.thickness),
+        set=lambda self, v: _ovr_set(self, 'thickness', v),
+        min=0.0, soft_max=0.05, unit='LENGTH', precision=4,
+    )
+    str_edge: FloatProperty(
+        name="Edge Thickness", description="Thickness at the edges of the selected strand (% of its thickness)",
+        get=lambda self: _ovr_get(self, 'edge', self.edge_thickness),
+        set=lambda self, v: _ovr_set(self, 'edge', v),
+        min=0.0, max=100.0, subtype='PERCENTAGE', precision=0,
+    )
+    str_tip: FloatProperty(
+        name="Thinner at Tip", description="How much the selected strand thins out towards its tip",
+        get=lambda self: _ovr_get(self, 'tip', self.tip_thin),
+        set=lambda self, v: _ovr_set(self, 'tip', v),
+        min=0.0, max=100.0, subtype='PERCENTAGE', precision=0,
+    )
     adj_row: IntProperty(name="Row", description="Which row (1 = root) of the selected strand",
                          default=1, min=1, max=64)
     adj_row_width: FloatProperty(
@@ -997,22 +1063,69 @@ THICKNESS_SHAPES = {
 }
 
 
+OVR_KEY = "maozao_thickness"
+
+
+def read_overrides(obj):
+    try:
+        return json.loads(obj.get(OVR_KEY, "{}"))
+    except Exception:
+        return {}
+
+
+def write_overrides(obj, d):
+    if d:
+        obj[OVR_KEY] = json.dumps(d)
+    elif OVR_KEY in obj:
+        del obj[OVR_KEY]
+
+
+def strand_thickness_params(s, ovr):
+    """(profile function, thickness, edge fraction, tip fraction) for a strand."""
+    shape_key = ovr.get('shape', 'GLOBAL')
+    if shape_key not in THICKNESS_SHAPES:
+        shape_key = s.thickness_shape
+    return (THICKNESS_SHAPES[shape_key][0],
+            ovr.get('thickness', s.thickness),
+            ovr.get('edge', s.edge_thickness) / 100.0,
+            ovr.get('tip', s.tip_thin) / 100.0)
+
+
+def effective_max_thickness(obj, s):
+    ovr = read_overrides(obj)
+    return max([s.thickness] + [v['thickness'] for v in ovr.values() if 'thickness' in v])
+
+
 def update_thickness_weights(obj, s):
-    """Weight 1 at the ribbon center, falling towards the edges by the profile shape."""
+    """Vertex weight = strand thickness at this point / modifier thickness.
+
+    The Solidify modifier uses the largest thickness of all strands, with an edge factor of 0,
+    so each strand's own thickness, shape, edge and tip settings are all encoded in its weights.
+    """
     me = obj.data
     a_u = me.attributes.get(ATTR_U)
     a_t = me.attributes.get(ATTR_T)
+    a_s = me.attributes.get(ATTR_STRAND)
     if a_u is None or a_t is None:
         return False
     vg = obj.vertex_groups.get(VGROUP_NAME) or obj.vertex_groups.new(name=VGROUP_NAME)
-    shape = THICKNESS_SHAPES.get(s.thickness_shape, THICKNESS_SHAPES['DIAMOND'])[0]
-    tip_thin = s.tip_thin / 100.0
+    ovr_all = read_overrides(obj)
+    t_mod = max(effective_max_thickness(obj, s), 1e-9)
+    cache = {}
     for i in range(len(me.vertices)):
+        sid = a_s.data[i].value if a_s is not None else 0
+        if sid not in cache:
+            cache[sid] = strand_thickness_params(s, ovr_all.get(str(sid), {}))
+        shape, thick, edge, tip = cache[sid]
         u = abs(a_u.data[i].value)
         t = a_t.data[i].value
-        w = max(0.0, min(1.0, shape(u)))
-        w *= 1.0 - tip_thin * smoothstep(t) ** 2
-        vg.add([i], w, 'REPLACE')
+        profile = max(0.0, min(1.0, shape(u))) * (1.0 - tip * smoothstep(t) ** 2)
+        w = thick * (edge + (1.0 - edge) * profile) / t_mod
+        vg.add([i], max(0.0, min(1.0, w)), 'REPLACE')
+    mod = obj.modifiers.get(MOD_NAME)
+    if mod is not None:
+        mod.thickness = t_mod
+        mod.thickness_vertex_group = 0.0
     me.update()
     obj.update_tag()
     return True
@@ -1036,9 +1149,9 @@ def apply_thickness(context, create, weights):
     mod.offset = THICKNESS_SHAPES.get(s.thickness_shape, THICKNESS_SHAPES['DIAMOND'])[1]
     mod.use_rim = True
     mod.use_even_offset = True
-    mod.thickness = s.thickness
+    mod.thickness = effective_max_thickness(obj, s)
     mod.vertex_group = VGROUP_NAME
-    mod.thickness_vertex_group = s.edge_thickness / 100.0
+    mod.thickness_vertex_group = 0.0
     return mod
 
 
@@ -1760,7 +1873,7 @@ def _live_curve_timer():
 def _selected_strand_overlay(context):
     """(outline points, selected row points) for the strand picked in the Width / Curve tabs."""
     s = context.scene.hair_tool
-    if s.adjust_tab == 'VERTEX' or s.adj_strand < 0:
+    if s.adj_strand < 0 or (s.adjust_tab == 'VERTEX' and not s.adj_for_thickness):
         return None, None
     obj = get_strands_object(context, create=False)
     if obj is None or len(obj.data.vertices) == 0:
@@ -1771,7 +1884,7 @@ def _selected_strand_overlay(context):
     mw, me = obj.matrix_world, obj.data
     outline = strand_outline(obj, s.adj_strand)
     row = None
-    if s.adjust_tab == 'WIDTH':
+    if s.adjust_tab == 'WIDTH' and not s.adj_for_thickness:
         r = min(max(s.adj_row, 1), len(rows)) - 1
         row = [mw @ me.vertices[i].co for i in rows[r]]
     return outline, row
@@ -2022,6 +2135,8 @@ class HAIR_OT_select_strand(Operator):
     bl_description = "Click a ribbon in the viewport to choose the strand to adjust. Right click / Esc cancels"
     bl_options = {'REGISTER', 'UNDO'}
 
+    for_thickness: BoolProperty(default=False, options={'SKIP_SAVE'})
+
     @classmethod
     def poll(cls, context):
         return (context.mode == 'OBJECT' and context.area is not None and context.area.type == 'VIEW_3D'
@@ -2073,6 +2188,7 @@ class HAIR_OT_select_strand(Operator):
             obj = get_strands_object(context, create=False)
             rows = strand_row_indices(obj.data, sid)
             s.adj_strand = sid
+            s.adj_for_thickness = self.for_thickness
             s.adj_row = max(1, (len(rows) + 1) // 2)
             load_strand_curve(context)
             self._end()
@@ -2082,6 +2198,25 @@ class HAIR_OT_select_strand(Operator):
 
     def cancel(self, context):
         self._end()
+
+
+class HAIR_OT_reset_strand_thickness(Operator):
+    bl_idname = "hair.reset_strand_thickness"
+    bl_label = "Reset to Step 5"
+    bl_description = "Remove this strand's own thickness settings so it follows Step 5 again"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def execute(self, context):
+        s = context.scene.hair_tool
+        obj = get_strands_object(context, create=False)
+        if obj is None or s.adj_strand < 0:
+            return {'CANCELLED'}
+        d = read_overrides(obj)
+        d.pop(str(s.adj_strand), None)
+        write_overrides(obj, d)
+        if obj.modifiers.get(MOD_NAME):
+            apply_thickness(context, create=False, weights=True)
+        return {'FINISHED'}
 
 
 class HAIR_OT_select_row(Operator):
@@ -2256,6 +2391,7 @@ class HAIR_OT_clear(Operator):
     def execute(self, context):
         get_strands_object(context, create=False).data.clear_geometry()
         clear_raw()
+        write_overrides(get_strands_object(context, create=False), {})
         _ADJ["hover"], _ADJ["active"], _ADJ["dots"] = [], [], []
         _STROKE["pts"] = []
         return {'FINISHED'}
@@ -2291,6 +2427,11 @@ def delete_strands(obj, sids):
     me.update()
     _drop_sids_from_data_mesh(RAW_NAME, sids)
     _drop_sids_from_data_mesh(ADJ_BASE_NAME, sids)
+    d = read_overrides(obj)
+    if any(str(k) in d for k in sids):
+        for k in sids:
+            d.pop(str(k), None)
+        write_overrides(obj, d)
 
 
 class HAIR_OT_clear_selected(Operator):
@@ -2407,7 +2548,7 @@ def _point_in_poly(pt, poly):
 
 class HAIR_OT_add_thickness(Operator):
     bl_idname = "hair.add_thickness"
-    bl_label = "Add / Update Thickness"
+    bl_label = "Apply Thickness"
     bl_description = "Add a Solidify modifier driven by a vertex group: thin edges, thick center"
     bl_options = {'REGISTER', 'UNDO'}
 
@@ -2617,7 +2758,7 @@ class HAIR_PT_draw(_SubPanel, Panel):
 
 
 class HAIR_PT_adjust(_SubPanel, Panel):
-    bl_label = "Step 4: Adjust"
+    bl_label = "Step 4: Adjust Shape"
     bl_idname = "HAIR_PT_adjust"
     bl_order = 3
 
@@ -2683,7 +2824,7 @@ class HAIR_PT_adjust(_SubPanel, Panel):
 
 
 class HAIR_PT_thickness(_SubPanel, Panel):
-    bl_label = "Step 5: Thickness"
+    bl_label = "Step 5: Thickness (all strands)"
     bl_idname = "HAIR_PT_thickness"
     bl_order = 4
 
@@ -2691,11 +2832,7 @@ class HAIR_PT_thickness(_SubPanel, Panel):
         layout = self.layout
         s = context.scene.hair_tool
         obj = get_strands_object(context, create=False)
-        has_mod = obj is not None and obj.modifiers.get(MOD_NAME) is not None
-
-        layout.operator("hair.add_thickness",
-                        text="Update Thickness" if has_mod else "Add Thickness",
-                        icon='MOD_SOLIDIFY')
+        layout.label(text="Default for every strand", icon='INFO')
         layout.prop(s, "thickness_shape")
         col = layout.column(align=True)
         col.prop(s, "thickness", slider=True)
@@ -2711,9 +2848,54 @@ class HAIR_PT_thickness(_SubPanel, Panel):
                 box.label(text="Ribbons have only 3 points across,", icon='INFO')
                 box.label(text="so Diamond / Round / Trapezoid look the same.")
                 box.operator("hair.refine_width_points", icon='MOD_SUBSURF')
+
+
+class HAIR_PT_thickness_adjust(_SubPanel, Panel):
+    bl_label = "Step 6: Adjust Thickness (one strand)"
+    bl_idname = "HAIR_PT_thickness_adjust"
+    bl_order = 5
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.hair_tool
+        obj = get_strands_object(context, create=False)
+        have = (obj is not None and s.adj_strand >= 0
+                and bool(strand_row_indices(obj.data, s.adj_strand)))
+        box = layout.box()
+        if have:
+            ovr = read_overrides(obj).get(str(s.adj_strand), {})
+            box.label(text=f"Strand {s.adj_strand}" + ("  (own settings)" if ovr else "  (follows Step 5)"),
+                      icon='MESH_GRID')
+        else:
+            box.alert = True
+            box.label(text="No strand selected yet", icon='INFO')
+        op = box.operator("hair.select_strand", text="Select Strand" if not have else "Select Another Strand",
+                          icon='RESTRICT_SELECT_OFF')
+        op.for_thickness = True
+        if have:
+            layout.prop(s, "str_shape")
+            col = layout.column(align=True)
+            col.prop(s, "str_thickness", slider=True)
+            col.prop(s, "str_edge", slider=True)
+            col.prop(s, "str_tip", slider=True)
+            layout.operator("hair.reset_strand_thickness", icon='LOOP_BACK')
+            layout.label(text="Triangle shapes and the offset follow Step 5", icon='INFO')
+
+
+class HAIR_PT_thickness_apply(_SubPanel, Panel):
+    bl_label = "Apply Thickness"
+    bl_idname = "HAIR_PT_thickness_apply"
+    bl_order = 6
+
+    def draw(self, context):
+        layout = self.layout
+        obj = get_strands_object(context, create=False)
+        has_mod = obj is not None and obj.modifiers.get(MOD_NAME) is not None
         row = layout.row(align=True)
-        row.operator("hair.bake_thickness", icon='CHECKMARK')
+        row.operator("hair.add_thickness",
+                     text="Update Thickness" if has_mod else "Apply Thickness", icon='MOD_SOLIDIFY')
         row.operator("hair.remove_thickness", text="Remove", icon='X')
+        layout.operator("hair.bake_thickness", icon='CHECKMARK')
 
 
 classes = (
@@ -2728,6 +2910,7 @@ classes = (
     HAIR_OT_adjust,
     HAIR_OT_snap_all,
     HAIR_OT_select_strand,
+    HAIR_OT_reset_strand_thickness,
     HAIR_OT_select_row,
     HAIR_OT_load_strand_curve,
     HAIR_OT_apply_strand_curve,
@@ -2747,6 +2930,8 @@ classes = (
     HAIR_PT_draw,
     HAIR_PT_adjust,
     HAIR_PT_thickness,
+    HAIR_PT_thickness_adjust,
+    HAIR_PT_thickness_apply,
 )
 
 
