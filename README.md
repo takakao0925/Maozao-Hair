@@ -1,41 +1,43 @@
-# Maozao Hair Strand Tool（毛蟲窩髮絲工具）
+# Maozao Hair Strand Tool
 
-Blender 外掛：仿 VRoid 的做法，先建立一個 **Hairnet（髮網）** 決定頭髮的弧度與體積，再直接在髮網上畫出一條條髮絲（髮片），並調整寬度、形狀與厚度，最後拆成獨立的物件。
+[English](README.md) | [繁體中文](README.zh-TW.md)
 
-- 作者：Taka
-- 版本：0.22.1
-- 需求：Blender 4.2 以上（以 Blender 5.2 開發測試）
-- 授權：見 [LICENSE](LICENSE)（可免費使用，包含商業用途；不可修改、不可販售本工具）
+A Blender add-on for VRoid-style hair: build a **hairnet** that sets the shape and volume of the hair, draw strands straight onto it as flat ribbons, tune their width, shape and thickness, then split them into separate objects.
 
-## 安裝
+- Author: Taka
+- Version: 0.22.1
+- Requires: Blender 4.2 or newer (developed and tested on Blender 5.2)
+- License: see [LICENSE](LICENSE). Free to use, including commercial work. Modifying the tool or selling it is not allowed.
 
-1. 下載本倉庫，把 `src/maozao_hair` 資料夾壓縮成 `maozao_hair.zip`（zip 裡要直接看到 `blender_manifest.toml`）。
-2. Blender → Edit → Preferences → Get Extensions → 右上角下拉選單 → **Install from Disk…**，選剛剛的 zip。
-3. 在 Installed 清單中確認已啟用。
-4. 在 3D 視窗按 **N**，找到分頁 **Maozao Hair**。
+## Installation
 
-更新版本時，請先存檔並完整重新啟動 Blender。
+1. Download this repository and zip the `src/maozao_hair` folder as `maozao_hair.zip` (`blender_manifest.toml` must be directly inside the zip).
+2. In Blender: Edit → Preferences → Get Extensions → top-right drop-down → **Install from Disk…**, then pick the zip.
+3. Make sure it is enabled in the Installed list.
+4. In the 3D Viewport press **N** and open the **Maozao Hair** tab.
 
-## 使用流程
+When updating, save your file and fully restart Blender.
 
-| 步驟 | 做什麼 |
+## Workflow
+
+| Step | What it does |
 |---|---|
-| Step 1: Hairnet | 新增或指定髮網（鳥籠狀網格），可在 Edit Mode 調整形狀。每個髮網各自擁有一份髮片 |
-| Step 2: Width | 設定髮片寬度：手動輸入或在髮網邊緣上取樣；用曲線決定沿髮絲的寬度變化，內建 Default、Straight Hair、Flat、Droplet、Pointed Tip 預設 |
-| Step 3: Draw Centerline | 在髮網上畫中心線，自動長出貼合髮網的髮片；可設定每條髮絲的列數與寬度點數、變化量、平滑度 |
-| Step 4: Adjust Shape（選用） | 像 Edit Mode 一樣點選、Shift 加選、框選，移動中心線或個別頂點；可逐條調整寬度與曲線 |
-| Step 5: Thickness | 全部髮絲的厚度、邊緣厚度、斷面形狀、髮尾變薄 |
-| Step 6: Adjust Thickness（選用） | 針對單一髮絲覆寫厚度設定 |
-| Step 7: Object | **Create as Separate** 挑選幾條髮絲拆成獨立物件，**Create as One** 把全部變成一個物件 |
+| Step 1: Hairnet | Add or pick a hairnet (a bird-cage mesh) and reshape it in Edit Mode. Every hairnet owns its own set of ribbons |
+| Step 2: Width | Set the ribbon width by typing a value or sampling a hairnet edge, and shape it along the strand with a curve. Presets: Default, Straight Hair, Flat, Droplet, Pointed Tip |
+| Step 3: Draw Centerline | Draw a centerline on the hairnet and a ribbon that follows the surface is generated. Set rows per strand, width points, variation and smoothness |
+| Step 4: Adjust Shape (optional) | Edit-Mode-like selection (click, Shift+click, box, A) to move centerlines or single vertices. Per-strand width and curve tabs |
+| Step 5: Thickness | Thickness for all strands: edge thickness, cross-section shape, thinner at tip |
+| Step 6: Adjust Thickness (optional) | Override the thickness settings for a single strand |
+| Step 7: Object | **Create as Separate** picks some strands and turns them into their own object; **Create as One** turns all strands into one object |
 
-厚度是用 Solidify 修改器加頂點群組做的，按 **Apply Thickness** 才會生效，滿意後可 **Bake**。
+Thickness uses a Solidify modifier driven by a vertex group. Press **Apply Thickness** to enable it, and **Bake** when you are happy with it.
 
-## 小提醒
+## Good to know
 
-- 繪製、調整等工具是互動式的：按 Esc、Enter 或右鍵結束；Alt、中鍵、滾輪照常轉視角。
-- 做完的獨立物件（Create as Separate / One）不能再用 Step 3～6 編輯；要改請在建立之前調好，或用一般 Blender 編輯。
-- 髮片只有 3 個寬度點時，不同斷面形狀看起來會一樣，可用 Add Width Points 增加。
+- The tools are interactive: Esc, Enter or right-click ends them; Alt, middle mouse and the wheel still navigate the view.
+- Objects made with Create as Separate / Create as One can no longer be edited with Steps 3–6. Finish your adjustments first, or edit them like any normal Blender mesh.
+- With only 3 width points the thickness shapes look identical; use Add Width Points to refine them.
 
-## 回報問題
+## Reporting problems
 
-請到本倉庫的 Issues 頁面，附上 Blender 版本與重現步驟。
+Please open an issue on this repository with your Blender version and the steps to reproduce.
