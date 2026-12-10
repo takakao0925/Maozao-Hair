@@ -1,4 +1,4 @@
-# Maozao Hair Strand Tool（毛蟲窩髮絲工具）
+# Maozao Hair Strand Tool（貓藻髮絲工具）
 
 [English](README.md) | **繁體中文**
 
