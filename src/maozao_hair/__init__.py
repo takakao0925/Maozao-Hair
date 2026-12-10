@@ -657,23 +657,71 @@ def grid_from_ribbon(centers, sides, widths, cols):
 # Ribbon mesh storage
 # ----------------------------------------------------------------------------
 
+RIBBON_PROP = "maozao_ribbons"        # on a hairnet: name of the ribbon object that belongs to it
+IS_RIBBONS_PROP = "maozao_is_ribbons"  # on a ribbon object
+LEGACY_RAW = "Hair_RawStrokes"
+LEGACY_BASE = "Hair_AdjustedBase"
+
+
+def _claimed_ribbon_names():
+    return {o.get(RIBBON_PROP) for o in bpy.data.objects if o.get(RIBBON_PROP)}
+
+
+def _ribbon_data_names(ribbons_name):
+    return ribbons_name + "_Raw", ribbons_name + "_Base"
+
+
 def get_strands_object(context, create=True):
+    """The ribbon object that belongs to the current hairnet (every hairnet has its own)."""
     s = context.scene.hair_tool
-    obj = s.strands
-    # ignore a stale pointer to the old curve-based strands from earlier versions
-    if obj is not None and obj.type == 'MESH' and obj.name in bpy.data.objects:
-        return obj
-    obj = bpy.data.objects.get(STRANDS_NAME)
-    if obj is not None and obj.type == 'MESH':
-        s.strands = obj
-        return obj
-    if not create:
+    net = s.hairnet
+    if net is None or net.type != 'MESH':
+        # no hairnet chosen: nothing to attach ribbons to
+        obj = s.strands
+        if obj is not None and obj.type == 'MESH' and obj.name in bpy.data.objects:
+            return obj
         return None
-    me = bpy.data.meshes.new(STRANDS_NAME)
-    obj = bpy.data.objects.new(STRANDS_NAME, me)
+    name = net.get(RIBBON_PROP)
+    obj = bpy.data.objects.get(name) if name else None
+    if obj is not None and obj.type == 'MESH':
+        if s.strands != obj:
+            s.strands = obj
+        return obj
+    # a ribbon object from before hairnets had their own: adopt it if nobody else owns it
+    legacy = bpy.data.objects.get(STRANDS_NAME)
+    if legacy is not None and legacy.type == 'MESH' and STRANDS_NAME not in _claimed_ribbon_names():
+        net[RIBBON_PROP] = legacy.name
+        legacy[IS_RIBBONS_PROP] = 1
+        raw, base = _ribbon_data_names(legacy.name)
+        for old, new in ((LEGACY_RAW, raw), (LEGACY_BASE, base)):
+            me = bpy.data.meshes.get(old)
+            if me is not None and bpy.data.meshes.get(new) is None:
+                me.name = new
+        s.strands = legacy
+        return legacy
+    if not create:
+        if s.strands is not None:
+            s.strands = None
+        return None
+    base_name = f"{net.name}_Ribbons"
+    me = bpy.data.meshes.new(base_name)
+    obj = bpy.data.objects.new(base_name, me)
     context.collection.objects.link(obj)
+    obj[IS_RIBBONS_PROP] = 1
+    net[RIBBON_PROP] = obj.name
+    for nm in _ribbon_data_names(obj.name):      # never inherit leftovers of a deleted ribbon object
+        old = bpy.data.meshes.get(nm)
+        if old is not None:
+            old.clear_geometry()
     s.strands = obj
     return obj
+
+
+def orphan_ribbon_objects():
+    """Ribbon objects whose hairnet no longer exists (deleted hairnets leave them behind)."""
+    claimed = _claimed_ribbon_names()
+    return [o for o in bpy.data.objects
+            if o.type == 'MESH' and o.get(IS_RIBBONS_PROP) and o.name not in claimed]
 
 
 _COUNT_CACHE = {"key": None, "count": 0}
@@ -823,14 +871,23 @@ def smooth_iterations(s):
 
 # --- original (unsmoothed) strokes, kept so Smooth can be switched on and off live ---
 
-RAW_NAME = "Hair_RawStrokes"
 ATTR_RAW_N = "hair_normal"
 
 
+def raw_name():
+    obj = get_strands_object(bpy.context, create=False)
+    return _ribbon_data_names(obj.name if obj else STRANDS_NAME)[0]
+
+
+def base_name():
+    obj = get_strands_object(bpy.context, create=False)
+    return _ribbon_data_names(obj.name if obj else STRANDS_NAME)[1]
+
+
 def get_raw_mesh(create=False):
-    me = bpy.data.meshes.get(RAW_NAME)
+    me = bpy.data.meshes.get(raw_name())
     if me is None and create:
-        me = bpy.data.meshes.new(RAW_NAME)
+        me = bpy.data.meshes.new(raw_name())
         me.use_fake_user = True      # data only, no object; survives save / reload
     return me
 
@@ -866,26 +923,23 @@ def read_raw():
     return out
 
 
-ADJ_BASE_NAME = "Hair_AdjustedBase"
-
-
 def clear_raw():
-    for name in (RAW_NAME, ADJ_BASE_NAME):
+    for name in (raw_name(), base_name()):
         me = bpy.data.meshes.get(name)
         if me is not None:
             me.clear_geometry()
 
 
 def read_adjusted_base():
-    me = bpy.data.meshes.get(ADJ_BASE_NAME)
+    me = bpy.data.meshes.get(base_name())
     return _collect_grids(me) if me is not None and len(me.vertices) else {}
 
 
 def store_adjusted_base(new_grids):
     """Remember the hand-edited shape of these strands; Smooth starts from it."""
-    me = bpy.data.meshes.get(ADJ_BASE_NAME)
+    me = bpy.data.meshes.get(base_name())
     if me is None:
-        me = bpy.data.meshes.new(ADJ_BASE_NAME)
+        me = bpy.data.meshes.new(base_name())
         me.use_fake_user = True
     grids = read_adjusted_base()
     grids.update(new_grids)
@@ -1321,6 +1375,31 @@ class HAIR_OT_edit_hairnet(Operator):
         net.select_set(True)
         context.view_layer.objects.active = net
         bpy.ops.object.mode_set(mode='EDIT')
+        return {'FINISHED'}
+
+
+class HAIR_OT_clean_orphans(Operator):
+    bl_idname = "hair.clean_orphans"
+    bl_label = "Delete Orphan Ribbons"
+    bl_description = "Delete ribbon objects whose hairnet was deleted, together with their stored data"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        n = 0
+        for o in orphan_ribbon_objects():
+            for nm in _ribbon_data_names(o.name):
+                me = bpy.data.meshes.get(nm)
+                if me is not None:
+                    bpy.data.meshes.remove(me)
+            me = o.data
+            bpy.data.objects.remove(o)
+            if me is not None and me.users == 0:
+                bpy.data.meshes.remove(me)
+            n += 1
+        self.report({'INFO'}, f"Deleted {n} orphan ribbon object(s)")
         return {'FINISHED'}
 
 
@@ -2535,8 +2614,8 @@ def delete_strands(obj, sids):
         bm.to_mesh(me)
     bm.free()
     me.update()
-    _drop_sids_from_data_mesh(RAW_NAME, sids)
-    _drop_sids_from_data_mesh(ADJ_BASE_NAME, sids)
+    _drop_sids_from_data_mesh(raw_name(), sids)
+    _drop_sids_from_data_mesh(base_name(), sids)
     d = read_overrides(obj)
     if any(str(k) in d for k in sids):
         for k in sids:
@@ -2575,8 +2654,8 @@ class HAIR_OT_clear_selected(Operator):
             return {'CANCELLED'}
         bmesh.ops.delete(bm, geom=[v for v in bm.verts if v[layer] in sids], context='VERTS')
         bmesh.update_edit_mesh(me)
-        _drop_sids_from_data_mesh(RAW_NAME, sids)
-        _drop_sids_from_data_mesh(ADJ_BASE_NAME, sids)
+        _drop_sids_from_data_mesh(raw_name(), sids)
+        _drop_sids_from_data_mesh(base_name(), sids)
         self.report({'INFO'}, f"Cleared {len(sids)} ribbon(s)")
         return {'FINISHED'}
 
@@ -2753,6 +2832,17 @@ class HAIR_PT_hairnet(_SubPanel, Panel):
         row.operator("hair.add_hairnet", icon='ADD')
         row.operator("hair.set_hairnet", text="Use Active", icon='EYEDROPPER')
 
+        if net is not None:
+            ribbons = get_strands_object(context, create=False)
+            layout.label(
+                text=f"Ribbons of this hairnet: {ribbon_count(context)}" if ribbons else "No ribbons on this hairnet yet",
+                icon='MESH_GRID')
+        orphans = orphan_ribbon_objects()
+        if orphans:
+            box = layout.box()
+            box.alert = True
+            box.label(text=f"{len(orphans)} ribbon object(s) belong to a deleted hairnet", icon='ERROR')
+            box.operator("hair.clean_orphans", icon='TRASH')
         if net is not None:
             hidden = net.hide_get()
             row = layout.row(align=True)
@@ -3035,6 +3125,7 @@ classes = (
     HAIR_OT_regenerate_hairnet,
     HAIR_OT_toggle_hairnet,
     HAIR_OT_edit_hairnet,
+    HAIR_OT_clean_orphans,
     HAIR_OT_set_hairnet,
     HAIR_OT_draw_strands,
     HAIR_OT_sample_width,
