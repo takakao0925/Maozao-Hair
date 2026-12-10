@@ -3144,7 +3144,7 @@ class HAIR_PT_main(Panel):
     bl_category = "Maozao Hair"
 
     def draw(self, context):
-        self.layout.label(text="Hairnet > Width > Draw > Thickness")
+        self.layout.label(text="Smooth > Hairnet > Width > Draw > Adjust > Thickness > Object")
 
 
 class _SubPanel:
@@ -3154,10 +3154,28 @@ class _SubPanel:
     bl_parent_id = "HAIR_PT_main"
 
 
+class HAIR_PT_smooth(_SubPanel, Panel):
+    bl_label = "Smooth (all strands)"
+    bl_idname = "HAIR_PT_smooth"
+    bl_order = 0
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.hair_tool
+        layout.prop(s, "use_smooth")
+        if s.use_smooth:
+            layout.prop(s, "smooth_amount", slider=True)
+            n_adj = adjusted_strand_count(context)
+            if n_adj:
+                layout.prop(s, "smooth_adjusted")
+                layout.label(text=f"{n_adj} hand-adjusted strands" +
+                             (" (smoothed too)" if s.smooth_adjusted else " (not smoothed)"), icon='INFO')
+
+
 class HAIR_PT_hairnet(_SubPanel, Panel):
     bl_label = "Step 1: Hairnet"
     bl_idname = "HAIR_PT_hairnet"
-    bl_order = 0
+    bl_order = 1
 
     def draw(self, context):
         layout = self.layout
@@ -3204,7 +3222,7 @@ class HAIR_PT_hairnet(_SubPanel, Panel):
 class HAIR_PT_width(_SubPanel, Panel):
     bl_label = "Step 2: Width"
     bl_idname = "HAIR_PT_width"
-    bl_order = 1
+    bl_order = 2
 
     def draw(self, context):
         layout = self.layout
@@ -3253,7 +3271,7 @@ class HAIR_PT_width(_SubPanel, Panel):
 class HAIR_PT_draw(_SubPanel, Panel):
     bl_label = "Step 3: Draw Centerline"
     bl_idname = "HAIR_PT_draw"
-    bl_order = 2
+    bl_order = 3
 
     def draw(self, context):
         layout = self.layout
@@ -3261,16 +3279,7 @@ class HAIR_PT_draw(_SubPanel, Panel):
 
         layout.operator("hair.draw_strands", icon='BRUSH_DATA', depress=tool_active("draw"))
 
-        row = layout.row()
-        row.prop(s, "mirror_x")
-        row.prop(s, "use_smooth")
-        if s.use_smooth:
-            layout.prop(s, "smooth_amount", slider=True)
-            n_adj = adjusted_strand_count(context)
-            if n_adj:
-                layout.prop(s, "smooth_adjusted")
-                layout.label(text=f"{n_adj} hand-adjusted strands" +
-                             (" (smoothed too)" if s.smooth_adjusted else " (not smoothed)"), icon='INFO')
+        layout.prop(s, "mirror_x")
 
         col = layout.column(align=True)
         col.prop(s, "surface_offset", slider=True)
@@ -3302,7 +3311,7 @@ class HAIR_PT_adjust(_SubPanel, Panel):
     bl_label = "Step 4: Adjust Shape (Optional)"
     bl_idname = "HAIR_PT_adjust"
     bl_options = {'DEFAULT_CLOSED'}
-    bl_order = 3
+    bl_order = 4
 
     def _strand_header(self, layout, context, s):
         obj = get_strands_object(context, create=False)
@@ -3383,7 +3392,7 @@ def _thickness_not_applied_banner(layout, obj):
 class HAIR_PT_thickness(_SubPanel, Panel):
     bl_label = "Step 5: Thickness (all strands)"
     bl_idname = "HAIR_PT_thickness"
-    bl_order = 4
+    bl_order = 5
 
     def draw(self, context):
         layout = self.layout
@@ -3412,7 +3421,7 @@ class HAIR_PT_thickness_adjust(_SubPanel, Panel):
     bl_label = "Step 6: Adjust Thickness (Optional)"
     bl_idname = "HAIR_PT_thickness_adjust"
     bl_options = {'DEFAULT_CLOSED'}
-    bl_order = 5
+    bl_order = 6
 
     def draw(self, context):
         layout = self.layout
@@ -3448,7 +3457,7 @@ class HAIR_PT_thickness_adjust(_SubPanel, Panel):
 class HAIR_PT_thickness_apply(_SubPanel, Panel):
     bl_label = "Step 7: Apply Thickness"
     bl_idname = "HAIR_PT_thickness_apply"
-    bl_order = 6
+    bl_order = 7
 
     def draw(self, context):
         layout = self.layout
@@ -3465,7 +3474,7 @@ class HAIR_PT_thickness_apply(_SubPanel, Panel):
 class HAIR_PT_object(_SubPanel, Panel):
     bl_label = "Step 8: Object"
     bl_idname = "HAIR_PT_object"
-    bl_order = 7
+    bl_order = 8
 
     def draw(self, context):
         layout = self.layout
@@ -3519,6 +3528,7 @@ classes = (
     HAIR_OT_remove_thickness,
     HAIR_OT_bake_thickness,
     HAIR_PT_main,
+    HAIR_PT_smooth,
     HAIR_PT_hairnet,
     HAIR_PT_width,
     HAIR_PT_draw,
