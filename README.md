@@ -5,7 +5,7 @@
 A Blender add-on for VRoid-style hair: build a **hairnet** that sets the shape and volume of the hair, draw strands straight onto it as flat ribbons, tune their width, shape and thickness, then split them into separate objects.
 
 - Author: Taka
-- Version: 0.22.1
+- Version: 0.23.0
 - Requires: Blender 4.2 or newer (developed and tested on Blender 5.2)
 - License: see [LICENSE](LICENSE). Free to use, including commercial work. Modifying the tool or selling it is not allowed.
 
@@ -28,14 +28,15 @@ When updating, save your file and fully restart Blender.
 | Step 4: Adjust Shape (optional) | Edit-Mode-like selection (click, Shift+click, box, A) to move centerlines or single vertices. Per-strand width and curve tabs |
 | Step 5: Thickness | Thickness for all strands: edge thickness, cross-section shape, thinner at tip |
 | Step 6: Adjust Thickness (optional) | Override the thickness settings for a single strand |
-| Step 7: Object | **Create as Separate** picks some strands and turns them into their own object; **Create as One** turns all strands into one object |
+| Step 7: Apply Thickness | **Apply Thickness** turns the thickness on (Solidify modifier + vertex group), **Remove** takes it off, **Bake** makes it permanent |
+| Step 8: Object | **Create as Separate** picks some strands and turns them into their own object; **Create as One** turns all strands into one object. A confirmation pops up first, because this cannot be reversed |
 
-Thickness uses a Solidify modifier driven by a vertex group. Press **Apply Thickness** to enable it, and **Bake** when you are happy with it.
+Thickness uses a Solidify modifier driven by a vertex group. Steps 5 and 6 only store the settings until you press **Apply Thickness** in Step 7.
 
 ## Good to know
 
 - The tools are interactive: Esc, Enter or right-click ends them; Alt, middle mouse and the wheel still navigate the view.
-- Objects made with Create as Separate / Create as One can no longer be edited with Steps 3–6. Finish your adjustments first, or edit them like any normal Blender mesh.
+- Objects made with Create as Separate / Create as One become plain meshes and can never be edited with Steps 3–6 again, even if they came from the same hairnet. Finish your adjustments first.
 - With only 3 width points the thickness shapes look identical; use Add Width Points to refine them.
 
 ## Reporting problems

@@ -691,6 +691,7 @@ def grid_from_ribbon(centers, sides, widths, cols):
 # ----------------------------------------------------------------------------
 
 RIBBON_PROP = "maozao_ribbons"        # on a hairnet: name of the ribbon object that belongs to it
+FINISHED_PROP = "maozao_finished"
 IS_RIBBONS_PROP = "maozao_is_ribbons"  # on a ribbon object
 LEGACY_RAW = "Hair_RawStrokes"
 LEGACY_BASE = "Hair_AdjustedBase"
@@ -722,7 +723,8 @@ def get_strands_object(context, create=True):
         return obj
     # a ribbon object from before hairnets had their own: adopt it if nobody else owns it
     legacy = bpy.data.objects.get(STRANDS_NAME)
-    if legacy is not None and legacy.type == 'MESH' and STRANDS_NAME not in _claimed_ribbon_names():
+    if (legacy is not None and legacy.type == 'MESH' and not legacy.get(FINISHED_PROP)
+            and STRANDS_NAME not in _claimed_ribbon_names()):
         net[RIBBON_PROP] = legacy.name
         legacy[IS_RIBBONS_PROP] = 1
         raw, base = _ribbon_data_names(legacy.name)
@@ -1414,6 +1416,10 @@ class HAIR_OT_edit_hairnet(Operator):
 
 
 PIECES_COLLECTION = "Hair Pieces"
+CREATE_WARNING = ("Once created, this becomes a plain mesh object. It can no longer be edited with "
+                  "Steps 3-6, and this cannot be reversed (only Undo works right after). Continue?")
+
+
 
 
 def _finish_piece(context, piece):
@@ -1424,6 +1430,7 @@ def _finish_piece(context, piece):
         del piece[IS_RIBBONS_PROP]
     if RIBBON_PROP in piece:
         del piece[RIBBON_PROP]
+    piece[FINISHED_PROP] = 1                     # a finished object is never adopted by the tool again
     name = (s.piece_name or "HairPiece").strip() or "HairPiece"
     piece.name = name
     piece.data.name = piece.name
@@ -1489,11 +1496,36 @@ class HAIR_OT_create_object(Operator):
         obj = get_strands_object(context, create=False)
         return _mode_ok(context) and obj is not None and len(obj.data.vertices) > 0
 
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self, event, title="Create as One", message=CREATE_WARNING, confirm_text="Create")
+
     def execute(self, context):
         leave_edit_mode(context)
         obj = create_object_from_all(context)
         _ADJ["hover"], _ADJ["active"], _ADJ["dots"], _ADJ["sel"] = [], [], [], []
         self.report({'INFO'}, f"Object '{obj.name}' created - the next strands go into a new object")
+        return {'FINISHED'}
+
+
+class HAIR_OT_create_separate_do(Operator):
+    bl_idname = "hair.create_separate_do"
+    bl_label = "Create as Separate"
+    bl_description = "Turn the picked ribbons into their own plain object (asks for confirmation)"
+    bl_options = {'REGISTER', 'UNDO', 'INTERNAL'}
+
+    sids: StringProperty(default="")
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(
+            self, event, title="Create as Separate", message=CREATE_WARNING, confirm_text="Create")
+
+    def execute(self, context):
+        sids = {int(i) for i in self.sids.split(",") if i.strip()}
+        if not sids or get_strands_object(context, create=False) is None:
+            return {'CANCELLED'}
+        piece = create_object_from_strands(context, sids)
+        self.report({'INFO'}, f"Object '{piece.name}' created from {len(sids)} ribbon(s)")
         return {'FINISHED'}
 
 
@@ -1514,8 +1546,7 @@ class HAIR_OT_create_separate(Operator):
         return context.mode == 'EDIT_MESH' and context.edit_object == obj
 
     def _create(self, context, sids):
-        piece = create_object_from_strands(context, sids)
-        self.report({'INFO'}, f"Object '{piece.name}' created from {len(sids)} ribbon(s)")
+        bpy.ops.hair.create_separate_do('INVOKE_DEFAULT', sids=",".join(str(i) for i in sorted(sids)))
 
     def execute(self, context):          # Edit Mode: use the selected vertices
         obj = get_strands_object(context, create=False)
@@ -3338,7 +3369,7 @@ class HAIR_PT_thickness_adjust(_SubPanel, Panel):
 
 
 class HAIR_PT_thickness_apply(_SubPanel, Panel):
-    bl_label = "Apply Thickness"
+    bl_label = "Step 7: Apply Thickness"
     bl_idname = "HAIR_PT_thickness_apply"
     bl_order = 6
 
@@ -3355,7 +3386,7 @@ class HAIR_PT_thickness_apply(_SubPanel, Panel):
 
 
 class HAIR_PT_object(_SubPanel, Panel):
-    bl_label = "Step 7: Object"
+    bl_label = "Step 8: Object"
     bl_idname = "HAIR_PT_object"
     bl_order = 7
 
@@ -3371,6 +3402,7 @@ class HAIR_PT_object(_SubPanel, Panel):
         col.separator()
         col.label(text=f"All {n} ribbons -> one object:" if obj is not None else "All ribbons -> one object:")
         col.operator("hair.create_object", icon='OUTLINER_OB_MESH')
+        layout.label(text="Becomes a plain mesh: Steps 3-6 cannot edit it", icon='ERROR')
         layout.label(text="Finished objects go to 'Hair Pieces'", icon='INFO')
 
 
@@ -3381,6 +3413,7 @@ classes = (
     HAIR_OT_toggle_hairnet,
     HAIR_OT_edit_hairnet,
     HAIR_OT_create_object,
+    HAIR_OT_create_separate_do,
     HAIR_OT_create_separate,
     HAIR_OT_clean_orphans,
     HAIR_OT_set_hairnet,
