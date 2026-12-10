@@ -818,7 +818,16 @@ def apply_smoothing_live(context):
             # hand-edited strand: smooth each column of its saved shape, then lock back on the hairnet
             g0 = base[sid]
             cols = len(g0[0])
-            sm = [smooth_polyline([row[c] for row in g0], iters) for c in range(cols)]
+            # a column has only a few rows, so scale the strength to the row count
+            # (the raw stroke has dozens of points and can take many more passes)
+            t = (s.smooth_amount / 100.0) * len(g0) * 0.5 if s.use_smooth else 0.0
+            n, frac = int(t), t - int(t)
+            sm = []
+            for c in range(cols):
+                col = [row[c] for row in g0]
+                a_ = smooth_polyline(col, n)
+                b_ = smooth_polyline(col, n + 1)
+                sm.append([pa.lerp(pb, frac) for pa, pb in zip(a_, b_)])
             net = s.hairnet
             mw = obj.matrix_world
             inv = mw.inverted()
@@ -827,7 +836,7 @@ def apply_smoothing_live(context):
                 row = []
                 for c in range(cols):
                     p = sm[c][r]
-                    if iters and net is not None and s.snap_to_net:
+                    if t > 0 and net is not None and s.snap_to_net:
                         p = inv @ snap_to_hairnet(net, mw @ p, s.surface_offset)
                     row.append(p)
                 rows_out.append(row)
