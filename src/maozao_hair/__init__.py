@@ -58,7 +58,30 @@ def preset_points(key):
     return DEFAULT_WIDTH_POINTS
 
 
+def leave_edit_mode(context):
+    """Starting another step ends the hairnet edit: back to Object Mode, hairnet deselected."""
+    try:
+        if context.mode != 'OBJECT':
+            net = context.scene.hair_tool.hairnet
+            eo = context.edit_object
+            if eo is not None and eo == net:
+                bpy.ops.object.mode_set(mode='OBJECT')
+                if net is not None and net.name in context.view_layer.objects:
+                    net.select_set(False)
+    except Exception as exc:
+        print("Maozao Hair: could not leave Edit Mode:", exc)
+
+
+def _mode_ok(context):
+    """OBJECT mode, or Edit Mode on the hairnet (the tool leaves it by itself)."""
+    if context.mode == 'OBJECT':
+        return True
+    net = context.scene.hair_tool.hairnet
+    return context.mode == 'EDIT_MESH' and net is not None and context.edit_object == net
+
+
 def _width_shape_update(self, context):
+    leave_edit_mode(context)
     try:
         reset_width_mapping(ensure_width_curve().mapping, preset_points(self.width_shape))
     except Exception as exc:
@@ -130,6 +153,7 @@ def _str_shape_set(self, value):
 
 def _smooth_update(self, context):
     """Smooth toggle / slider: rebuild the strokes live so the result is visible right away."""
+    leave_edit_mode(context)
     try:
         apply_smoothing_live(context)
     except Exception as exc:
@@ -137,6 +161,7 @@ def _smooth_update(self, context):
 
 
 def _thickness_mod_update(self, context):
+    leave_edit_mode(context)
     apply_thickness(context, create=False, weights=True)
 
 
@@ -146,11 +171,13 @@ def sync_manual_from_sample(s):
 
 
 def _sample_update(self, context):
+    leave_edit_mode(context)
     if self.sample_done:
         sync_manual_from_sample(self)
 
 
 def _thickness_weights_update(self, context):
+    leave_edit_mode(context)
     apply_thickness(context, create=False, weights=True)
 
 
@@ -1334,9 +1361,10 @@ class HAIR_OT_regenerate_hairnet(Operator):
     @classmethod
     def poll(cls, context):
         net = context.scene.hair_tool.hairnet
-        return net is not None and context.mode == 'OBJECT'
+        return net is not None and _mode_ok(context)
 
     def invoke(self, context, event):
+        leave_edit_mode(context)
         return context.window_manager.invoke_confirm(
             self, event, message="Rebuild the hairnet? Manual shape edits will be lost.")
 
@@ -1459,9 +1487,10 @@ class HAIR_OT_create_object(Operator):
     @classmethod
     def poll(cls, context):
         obj = get_strands_object(context, create=False)
-        return context.mode == 'OBJECT' and obj is not None and len(obj.data.vertices) > 0
+        return _mode_ok(context) and obj is not None and len(obj.data.vertices) > 0
 
     def execute(self, context):
+        leave_edit_mode(context)
         obj = create_object_from_all(context)
         _ADJ["hover"], _ADJ["active"], _ADJ["dots"], _ADJ["sel"] = [], [], [], []
         self.report({'INFO'}, f"Object '{obj.name}' created - the next strands go into a new object")
@@ -1638,9 +1667,7 @@ class HAIR_OT_draw_strands(Operator):
         if s.hairnet is None:
             self.report({'ERROR'}, "Set a hairnet first (Add Hairnet or Use Active as Hairnet)")
             return {'CANCELLED'}
-        if context.mode != 'OBJECT':
-            self.report({'ERROR'}, "Switch to Object Mode to draw strands")
-            return {'CANCELLED'}
+        leave_edit_mode(context)
         if s.width_mode == 'SAMPLE' and not s.sample_done:
             self.report({'ERROR'}, "Select an edge for the width first (or switch Width Source to Manual)")
             return {'CANCELLED'}
@@ -1788,9 +1815,7 @@ class HAIR_OT_sample_width(Operator):
         if s.hairnet is None:
             self.report({'ERROR'}, "Set a hairnet first")
             return {'CANCELLED'}
-        if context.mode != 'OBJECT':
-            self.report({'ERROR'}, "Switch to Object Mode to sample")
-            return {'CANCELLED'}
+        leave_edit_mode(context)
         self.area = context.area
         self.area.header_text_set("Sample width: click a hairnet edge | Alt/MMB/Wheel = navigate | RMB/Esc = cancel")
         self.token = _new_tool_token()    # any older Draw/Sample modal stops itself
@@ -2278,9 +2303,7 @@ class HAIR_OT_adjust(Operator):
         if s.hairnet is None:
             self.report({'ERROR'}, "Set a hairnet first")
             return {'CANCELLED'}
-        if context.mode != 'OBJECT':
-            self.report({'ERROR'}, "Switch to Object Mode to adjust ribbons")
-            return {'CANCELLED'}
+        leave_edit_mode(context)
         obj = get_strands_object(context, create=False)
         if obj is None or len(obj.data.vertices) == 0:
             self.report({'ERROR'}, "No ribbons yet - draw a centerline first (Step 3)")
@@ -2516,10 +2539,11 @@ class HAIR_OT_select_strand(Operator):
 
     @classmethod
     def poll(cls, context):
-        return (context.mode == 'OBJECT' and context.area is not None and context.area.type == 'VIEW_3D'
+        return (_mode_ok(context) and context.area is not None and context.area.type == 'VIEW_3D'
                 and get_strands_object(context, create=False) is not None)
 
     def invoke(self, context, event):
+        leave_edit_mode(context)
         obj = get_strands_object(context, create=False)
         if obj is None or len(obj.data.vertices) == 0:
             self.report({'ERROR'}, "No ribbons yet - draw a centerline first (Step 3)")
@@ -2660,10 +2684,11 @@ class HAIR_OT_snap_all(Operator):
     @classmethod
     def poll(cls, context):
         s = context.scene.hair_tool
-        return (context.mode == 'OBJECT' and s.hairnet is not None
+        return (_mode_ok(context) and s.hairnet is not None
                 and get_strands_object(context, create=False) is not None)
 
     def execute(self, context):
+        leave_edit_mode(context)
         n = snap_all_to_hairnet(context)
         self.report({'INFO'}, f"Snapped {n} vertices to the hairnet")
         return {'FINISHED'}
@@ -2732,9 +2757,10 @@ class HAIR_OT_refine_width_points(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and get_strands_object(context, create=False) is not None
+        return _mode_ok(context) and get_strands_object(context, create=False) is not None
 
     def execute(self, context):
+        leave_edit_mode(context)
         s = context.scene.hair_tool
         obj = get_strands_object(context, create=False)
         n = max(5, s.width_points)
@@ -2758,9 +2784,10 @@ class HAIR_OT_rebuild(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and get_strands_object(context, create=False) is not None
+        return _mode_ok(context) and get_strands_object(context, create=False) is not None
 
     def execute(self, context):
+        leave_edit_mode(context)
         n = rebuild_strands(context, context.scene.hair_tool.only_selected)
         self.report({'INFO'}, f"Rebuilt {n} ribbon(s)")
         return {'FINISHED'}
@@ -2773,9 +2800,10 @@ class HAIR_OT_clear(Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.mode == 'OBJECT' and get_strands_object(context, create=False) is not None
+        return _mode_ok(context) and get_strands_object(context, create=False) is not None
 
     def invoke(self, context, event):
+        leave_edit_mode(context)
         return context.window_manager.invoke_confirm(self, event)
 
     def execute(self, context):
@@ -2945,9 +2973,10 @@ class HAIR_OT_add_thickness(Operator):
     @classmethod
     def poll(cls, context):
         obj = get_strands_object(context, create=False)
-        return context.mode == 'OBJECT' and obj is not None and len(obj.data.vertices) > 0
+        return _mode_ok(context) and obj is not None and len(obj.data.vertices) > 0
 
     def execute(self, context):
+        leave_edit_mode(context)
         mod = apply_thickness(context, create=True, weights=True)
         if mod is None:
             self.report({'ERROR'}, "No ribbons found. Draw some centerlines first")
@@ -2964,9 +2993,10 @@ class HAIR_OT_remove_thickness(Operator):
     @classmethod
     def poll(cls, context):
         obj = get_strands_object(context, create=False)
-        return context.mode == 'OBJECT' and obj is not None and obj.modifiers.get(MOD_NAME) is not None
+        return _mode_ok(context) and obj is not None and obj.modifiers.get(MOD_NAME) is not None
 
     def execute(self, context):
+        leave_edit_mode(context)
         obj = get_strands_object(context, create=False)
         obj.modifiers.remove(obj.modifiers[MOD_NAME])
         context.scene.hair_tool.adj_strand = -1
@@ -2982,9 +3012,10 @@ class HAIR_OT_bake_thickness(Operator):
     @classmethod
     def poll(cls, context):
         obj = get_strands_object(context, create=False)
-        return context.mode == 'OBJECT' and obj is not None and obj.modifiers.get(MOD_NAME) is not None
+        return _mode_ok(context) and obj is not None and obj.modifiers.get(MOD_NAME) is not None
 
     def invoke(self, context, event):
+        leave_edit_mode(context)
         return context.window_manager.invoke_confirm(
             self, event, message="Bake thickness into the mesh? The thickness sliders stop working afterwards.")
 
