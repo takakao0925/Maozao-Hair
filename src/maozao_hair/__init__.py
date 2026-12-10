@@ -1387,11 +1387,72 @@ class HAIR_OT_edit_hairnet(Operator):
 PIECES_COLLECTION = "Hair Pieces"
 
 
-class HAIR_OT_create_piece(Operator):
-    bl_idname = "hair.create_piece"
-    bl_label = "Create Object"
-    bl_description = ("Finish the ribbons drawn so far on this hairnet as their own object (kept in the "
-                      "'Hair Pieces' collection). The next strands you draw start a new, separate object")
+def _finish_piece(context, piece):
+    """Turn a ribbon object into a plain finished object: no tool data, own collection, own name."""
+    s = context.scene.hair_tool
+    write_overrides(piece, {})
+    if IS_RIBBONS_PROP in piece:
+        del piece[IS_RIBBONS_PROP]
+    if RIBBON_PROP in piece:
+        del piece[RIBBON_PROP]
+    name = (s.piece_name or "HairPiece").strip() or "HairPiece"
+    piece.name = name
+    piece.data.name = piece.name
+    coll = bpy.data.collections.get(PIECES_COLLECTION)
+    if coll is None:
+        coll = bpy.data.collections.new(PIECES_COLLECTION)
+    if coll not in list(context.scene.collection.children):
+        context.scene.collection.children.link(coll)
+    for c in list(piece.users_collection):
+        c.objects.unlink(piece)
+    coll.objects.link(piece)
+    piece.hide_set(False)
+    return piece
+
+
+def create_object_from_all(context):
+    """The whole ribbon object becomes the finished object; the hairnet starts a fresh one."""
+    s = context.scene.hair_tool
+    obj = get_strands_object(context, create=False)
+    net = s.hairnet
+    for nm in _ribbon_data_names(obj.name):
+        me = bpy.data.meshes.get(nm)
+        if me is not None:
+            bpy.data.meshes.remove(me)
+    if net is not None and RIBBON_PROP in net:
+        del net[RIBBON_PROP]
+    _finish_piece(context, obj)
+    s.strands = None
+    s.adj_strand = -1
+    return obj
+
+
+def create_object_from_strands(context, sids):
+    """Copy the chosen strands into a new finished object and remove them from the working ribbons."""
+    obj = get_strands_object(context, create=False)
+    piece = obj.copy()
+    piece.data = obj.data.copy()
+    context.collection.objects.link(piece)
+    bm = bmesh.new()
+    bm.from_mesh(piece.data)
+    layer = bm.verts.layers.int.get(ATTR_STRAND)
+    doomed = [v for v in bm.verts if v[layer] not in sids]
+    if doomed:
+        bmesh.ops.delete(bm, geom=doomed, context='VERTS')
+    bm.to_mesh(piece.data)
+    bm.free()
+    piece.data.update()
+    delete_strands(obj, set(sids))          # also drops their raw strokes / adjusted base / overrides
+    _finish_piece(context, piece)
+    context.scene.hair_tool.adj_strand = -1
+    return piece
+
+
+class HAIR_OT_create_object(Operator):
+    bl_idname = "hair.create_object"
+    bl_label = "Create as One"
+    bl_description = ("Finish ALL ribbons of this hairnet as one object (kept in the 'Hair Pieces' collection). "
+                      "The next strands you draw start a new, separate object")
     bl_options = {'REGISTER', 'UNDO'}
 
     @classmethod
@@ -1400,37 +1461,121 @@ class HAIR_OT_create_piece(Operator):
         return context.mode == 'OBJECT' and obj is not None and len(obj.data.vertices) > 0
 
     def execute(self, context):
-        s = context.scene.hair_tool
-        obj = get_strands_object(context, create=False)
-        net = s.hairnet
-        # the tool's working data is no longer needed for a finished piece
-        for nm in _ribbon_data_names(obj.name):
-            me = bpy.data.meshes.get(nm)
-            if me is not None:
-                bpy.data.meshes.remove(me)
-        write_overrides(obj, {})
-        if IS_RIBBONS_PROP in obj:
-            del obj[IS_RIBBONS_PROP]
-        if net is not None and RIBBON_PROP in net:
-            del net[RIBBON_PROP]
-        name = (s.piece_name or "HairPiece").strip() or "HairPiece"
-        obj.name = name
-        obj.data.name = obj.name
-        # put the piece into its own collection so it is easy to find in the Outliner
-        coll = bpy.data.collections.get(PIECES_COLLECTION)
-        if coll is None:
-            coll = bpy.data.collections.new(PIECES_COLLECTION)
-        if coll.name not in context.scene.collection.children_recursive and coll not in list(
-                context.scene.collection.children):
-            context.scene.collection.children.link(coll)
-        for c in list(obj.users_collection):
-            c.objects.unlink(obj)
-        coll.objects.link(obj)
-        s.strands = None
-        s.adj_strand = -1
+        obj = create_object_from_all(context)
         _ADJ["hover"], _ADJ["active"], _ADJ["dots"], _ADJ["sel"] = [], [], [], []
         self.report({'INFO'}, f"Object '{obj.name}' created - the next strands go into a new object")
         return {'FINISHED'}
+
+
+class HAIR_OT_create_separate(Operator):
+    bl_idname = "hair.create_separate"
+    bl_label = "Create as Separate"
+    bl_description = ("Click the ribbons you want (click again to deselect), then press Enter: they become their own "
+                      "object and the rest stay here. In Edit Mode, the ribbons with selected vertices are used")
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        obj = get_strands_object(context, create=False)
+        if obj is None or len(obj.data.vertices) == 0:
+            return False
+        if context.mode == 'OBJECT':
+            return context.area is not None and context.area.type == 'VIEW_3D'
+        return context.mode == 'EDIT_MESH' and context.edit_object == obj
+
+    def _create(self, context, sids):
+        piece = create_object_from_strands(context, sids)
+        self.report({'INFO'}, f"Object '{piece.name}' created from {len(sids)} ribbon(s)")
+
+    def execute(self, context):          # Edit Mode: use the selected vertices
+        obj = get_strands_object(context, create=False)
+        if context.mode != 'EDIT_MESH':
+            return {'CANCELLED'}
+        bm = bmesh.from_edit_mesh(obj.data)
+        layer = bm.verts.layers.int.get(ATTR_STRAND)
+        sids = {v[layer] for v in bm.verts if v.select} if layer is not None else set()
+        if not sids:
+            self.report({'WARNING'}, "Nothing selected - select ribbon vertices first")
+            return {'CANCELLED'}
+        bpy.ops.object.mode_set(mode='OBJECT')
+        self._create(context, sids)
+        return {'FINISHED'}
+
+    def invoke(self, context, event):
+        if context.mode == 'EDIT_MESH':
+            return self.execute(context)
+        self.area = context.area
+        self.token = _new_tool_token()
+        self.sel = set()
+        _HOVER["edge"] = None
+        _STROKE["pts"] = []
+        _ADJ["hover"], _ADJ["active"], _ADJ["dots"], _ADJ["sel"] = [], [], [], []
+        context.window_manager.modal_handler_add(self)
+        self._header()
+        return {'RUNNING_MODAL'}
+
+    def _header(self):
+        self.area.header_text_set(
+            f"Create as separate: click ribbons ({len(self.sel)} selected) | A = all | "
+            "Enter = create | RMB/Esc = cancel | Alt/MMB/Wheel = navigate")
+
+    def _end(self):
+        _ADJ["hover"], _ADJ["sel"] = [], []
+        self.area.header_text_set(None)
+        self.area.tag_redraw()
+
+    def _redraw_selection(self, context):
+        obj = get_strands_object(context, create=False)
+        _ADJ["sel"] = [strand_outline(obj, sid) for sid in self.sel]
+        self._header()
+        self.area.tag_redraw()
+
+    def modal(self, context, event):
+        if self.token != _TOOL["token"]:
+            _ADJ["hover"], _ADJ["sel"] = [], []
+            return {'CANCELLED', 'PASS_THROUGH'}
+        if (event.alt or event.type in {'MIDDLEMOUSE', 'WHEELUPMOUSE', 'WHEELDOWNMOUSE',
+                                        'TRACKPADPAN', 'TRACKPADZOOM', 'MOUSEROTATE'}
+                or event.type.startswith('NUMPAD') or event.type.startswith('NDOF')):
+            return {'PASS_THROUGH'}
+        if event.type in {'ESC', 'RIGHTMOUSE'} and event.value == 'PRESS':
+            self._end()
+            return {'CANCELLED'}
+        obj = get_strands_object(context, create=False)
+        if obj is None or len(obj.data.vertices) == 0:
+            self._end()
+            return {'CANCELLED'}
+        if event.type in {'RET', 'NUMPAD_ENTER'} and event.value == 'PRESS':
+            if not self.sel:
+                self.report({'WARNING'}, "Click at least one ribbon first")
+                return {'RUNNING_MODAL'}
+            sids = set(self.sel)
+            self._end()
+            self._create(context, sids)
+            return {'FINISHED'}
+        if event.type == 'A' and event.value == 'PRESS':
+            all_ids = {k for k, _v in _collect_grids(obj.data).items()}
+            self.sel = set() if self.sel == all_ids else all_ids
+            self._redraw_selection(context)
+            return {'RUNNING_MODAL'}
+        if event.type == 'MOUSEMOVE':
+            if viewport_region_at(self.area, event) is None:
+                return {'PASS_THROUGH'}
+            _ADJ["hover"] = pick_ribbon(context, self.area, event)[1]
+            self.area.tag_redraw()
+            return {'RUNNING_MODAL'}
+        if event.type == 'LEFTMOUSE' and event.value == 'PRESS':
+            if viewport_region_at(self.area, event) is None:
+                return {'PASS_THROUGH'}
+            sid, _o = pick_ribbon(context, self.area, event)
+            if sid is not None:
+                self.sel.symmetric_difference_update({sid})
+                self._redraw_selection(context)
+            return {'RUNNING_MODAL'}
+        return {'PASS_THROUGH'}
+
+    def cancel(self, context):
+        self._end()
 
 
 class HAIR_OT_clean_orphans(Operator):
@@ -3173,11 +3318,26 @@ class HAIR_PT_thickness_apply(_SubPanel, Panel):
                      text="Update Thickness" if has_mod else "Apply Thickness", icon='MOD_SOLIDIFY')
         row.operator("hair.remove_thickness", text="Remove", icon='X')
         layout.operator("hair.bake_thickness", icon='CHECKMARK')
-        layout.separator()
-        box = layout.box()
-        box.label(text="Finish this hair as its own object")
-        box.prop(s, "piece_name")
-        box.operator("hair.create_piece", icon='OUTLINER_OB_MESH')
+
+
+class HAIR_PT_object(_SubPanel, Panel):
+    bl_label = "Step 7: Object"
+    bl_idname = "HAIR_PT_object"
+    bl_order = 7
+
+    def draw(self, context):
+        layout = self.layout
+        s = context.scene.hair_tool
+        obj = get_strands_object(context, create=False)
+        n = ribbon_count(context)
+        layout.prop(s, "piece_name")
+        col = layout.column()
+        col.label(text="Pick some ribbons -> their own object:")
+        col.operator("hair.create_separate", icon='RESTRICT_SELECT_OFF')
+        col.separator()
+        col.label(text=f"All {n} ribbons -> one object:" if obj is not None else "All ribbons -> one object:")
+        col.operator("hair.create_object", icon='OUTLINER_OB_MESH')
+        layout.label(text="Finished objects go to 'Hair Pieces'", icon='INFO')
 
 
 classes = (
@@ -3186,7 +3346,8 @@ classes = (
     HAIR_OT_regenerate_hairnet,
     HAIR_OT_toggle_hairnet,
     HAIR_OT_edit_hairnet,
-    HAIR_OT_create_piece,
+    HAIR_OT_create_object,
+    HAIR_OT_create_separate,
     HAIR_OT_clean_orphans,
     HAIR_OT_set_hairnet,
     HAIR_OT_draw_strands,
@@ -3217,6 +3378,7 @@ classes = (
     HAIR_PT_thickness,
     HAIR_PT_thickness_adjust,
     HAIR_PT_thickness_apply,
+    HAIR_PT_object,
 )
 
 
